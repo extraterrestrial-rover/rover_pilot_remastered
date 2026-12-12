@@ -7,7 +7,7 @@
 
 #define FIRMWARE_VERSION_MAJOR 1
 #define FIRMWARE_VERSION_MINOR 3
-#define FIRMWARE_VERSION_PATCH 0
+#define FIRMWARE_VERSION_PATCH 1
 
 // ------------------------------------------------------------------------------------------- control mode
 // Current plan: open loop with the encoders read and reported only. The PWM never depends on the encoder.
@@ -61,7 +61,8 @@
 
 // ------------------------------------------------------------------------------------------- board wiring
 // The arm PCB (ESP32-WROOM-32 30-pin dev board, schematic ESP32_INFERNO): two motor-driver channels (DIR + PWM, as on
-// the rover) and two encoder inputs, encoders powered from 3.3 V. Each joint below says which channel its motor uses.
+// the rover) and two encoder inputs, encoders powered from 3.3 V. Each joint below picks the driver channel its motor uses and,
+// separately, the encoder channel its encoder uses.
 // GPIO 34 / 35 are input-only and have no internal pull-up: if the encoder outputs are open-collector, fit external
 // pull-ups to 3.3 V. GPIO 12 (MD_1 DIR) is a strapping pin: if the driver pulls it high at power-up the ESP32 does not
 // boot. On the master, the motor-driver pins of both channels are held low.
@@ -86,7 +87,8 @@ static constexpr ChannelPins kChannels[2] = {
 struct JointHardware {
   const char* name;
   uint8_t i2c_address;    // PLACEHOLDER
-  uint8_t channel;        // motor-driver + encoder channel on the slave board (kChannels); PLACEHOLDER: 0 on every slave
+  uint8_t channel;          // motor-driver channel on the slave board (kChannels: 0 = MD_0, 1 = MD_1)
+  uint8_t encoder_channel;  // encoder input on the slave board (kChannels: 0 = ENCODER_0, 1 = ENCODER_1)
   uint8_t forward_level;  // DIR pin level for positive rotation
   bool encoder_reversed;  // true if the encoder counts down while the motor turns positive
   // Gearmotor output rpm at PWM 255 (PLACEHOLDER; must match motor_max_rpm in config/arm.yaml). In open loop it is only
@@ -99,11 +101,13 @@ struct JointHardware {
 
 // PLACEHOLDER motors: goBILDA 5203 Yellow Jacket 50.9:1 (117 rpm at 12 V, 1425.1 counts per output revolution).
 // The last two fields follow the control-mode switches above; set them per joint to mix modes.
+// Current wiring on every slave: the driver on MD_0 (GPIO 33 / 25), the encoder on ENCODER_1 (GPIO 18 / 5).
+// MD_1 stays unused: its DIR is GPIO 12, a strapping pin that a connected driver can pull high at power-up.
 static constexpr JointHardware kJoints[4] = {
-    {"shoulder", 0x10, 0, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
-    {"elbow", 0x11, 0, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
-    {"wrist_a", 0x12, 0, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
-    {"wrist_b", 0x13, 0, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
+    {"shoulder", 0x10, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
+    {"elbow", 0x11, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
+    {"wrist_a", 0x12, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
+    {"wrist_b", 0x13, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
 };
 
 // ------------------------------------------------------------------------------------------- slave control tuning

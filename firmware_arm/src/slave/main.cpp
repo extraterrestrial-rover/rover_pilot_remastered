@@ -28,10 +28,11 @@ static_assert(SLAVE_JOINT >= 0 && SLAVE_JOINT < arm::kMotors, "SLAVE_JOINT must 
 namespace {
 
 constexpr const JointHardware& kJoint = kJoints[SLAVE_JOINT];
-static_assert(kJoint.channel < 2, "kJoints[].channel must be 0 or 1");
-constexpr ChannelPins kPins = kChannels[kJoint.channel];
-constexpr ChannelPins kOtherPins = kChannels[1 - kJoint.channel];  // unused channel: its driver is held off
-static_assert(kPins.encoder_a_pin < 40 && kPins.encoder_b_pin < 40, "encoder pins must be ESP32 GPIOs");
+static_assert(kJoint.channel < 2 && kJoint.encoder_channel < 2, "kJoints[].channel / encoder_channel must be 0 or 1");
+constexpr ChannelPins kPins = kChannels[kJoint.channel];                // motor driver DIR / PWM
+constexpr ChannelPins kOtherPins = kChannels[1 - kJoint.channel];       // unused driver channel: held off
+constexpr ChannelPins kEncoderPins = kChannels[kJoint.encoder_channel];  // encoder A / B
+static_assert(kEncoderPins.encoder_a_pin < 40 && kEncoderPins.encoder_b_pin < 40, "encoder pins must be ESP32 GPIOs");
 const arm::JointConfig kConfig = {
     kJoint.max_rpm,
     kJoint.counts_per_rev,
@@ -73,7 +74,7 @@ void IRAM_ATTR on_encoder_edge() {
   // Index: previous AB state * 4 + new AB state. 00 -> 01 -> 11 -> 10 counts up; impossible jumps count 0.
   // DRAM_ATTR: the ISR must not read this table from flash while the flash cache is disabled (e.g. an OTA write).
   static const DRAM_ATTR int8_t kStep[16] = {0, 1, -1, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, -1, 1, 0};
-  const uint8_t state = static_cast<uint8_t>((read_pin(kPins.encoder_a_pin) << 1) | read_pin(kPins.encoder_b_pin));
+  const uint8_t state = static_cast<uint8_t>((read_pin(kEncoderPins.encoder_a_pin) << 1) | read_pin(kEncoderPins.encoder_b_pin));
   encoder_count = encoder_count + kStep[(encoder_state << 2) | state];
   encoder_state = state;
 }
@@ -188,11 +189,11 @@ void setup() {
   digitalWrite(kOtherPins.pwm_pin, LOW);
   pinMode(STATUS_LED_PIN, OUTPUT);
   // GPIO 34-39 have no internal pull-up (external ones are needed for open-collector encoders).
-  pinMode(kPins.encoder_a_pin, kPins.encoder_a_pin >= 34 ? INPUT : INPUT_PULLUP);
-  pinMode(kPins.encoder_b_pin, kPins.encoder_b_pin >= 34 ? INPUT : INPUT_PULLUP);
-  encoder_state = static_cast<uint8_t>((read_pin(kPins.encoder_a_pin) << 1) | read_pin(kPins.encoder_b_pin));
-  attachInterrupt(digitalPinToInterrupt(kPins.encoder_a_pin), on_encoder_edge, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(kPins.encoder_b_pin), on_encoder_edge, CHANGE);
+  pinMode(kEncoderPins.encoder_a_pin, kEncoderPins.encoder_a_pin >= 34 ? INPUT : INPUT_PULLUP);
+  pinMode(kEncoderPins.encoder_b_pin, kEncoderPins.encoder_b_pin >= 34 ? INPUT : INPUT_PULLUP);
+  encoder_state = static_cast<uint8_t>((read_pin(kEncoderPins.encoder_a_pin) << 1) | read_pin(kEncoderPins.encoder_b_pin));
+  attachInterrupt(digitalPinToInterrupt(kEncoderPins.encoder_a_pin), on_encoder_edge, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(kEncoderPins.encoder_b_pin), on_encoder_edge, CHANGE);
   reset_reason = static_cast<uint8_t>(esp_reset_reason());
   Serial.begin(115200);
 
