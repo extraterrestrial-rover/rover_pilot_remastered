@@ -53,7 +53,8 @@ The e-stop starts **latched**. After launching, centre everything and press Opti
 | Base station dies or link lost | Heartbeat goes stale; `arm_driver` sends the e-stop flag | about 0.5 s | link back, Options |
 | `arm_driver` killed, arm computer sleeps, USB unplugged | No commands reach the master; master timeout | ≤ 0.3 s | restart; the master waits for centred inputs |
 | Master resets or hangs | The slaves hear nothing; each stops its own motor (a hung master is then reset by its watchdog within 1 s) | 0.1 s | the master waits for centred inputs |
-| A slave stops answering (wire, power, crash) | Master: FAULT, every motor stops, the log names the slave | ≤ 0.1 s + one bus cycle | fix it, then **Circle, then Options** |
+| A slave stops answering (wire, power, crash) | Master: FAULT on the **first failed exchange**, every motor stops, the log names the slave | one bus cycle (≤ 20 ms) | fix it, then **Circle, then Options** |
+| A slave keeps answering but its control loop hangs (counter frozen) | Master: FAULT after the 100 ms freshness timeout, every motor stops | ≤ 0.1 s | fix it, then **Circle, then Options** |
 | A slave stalls or turns against its PWM (only with `ENCODER_FAULT_CHECKS 1`; off by default) | Slave: FAULT; master: FAULT, every motor stops | stall 1 s, direction 0.3 s | **Circle, then Options** |
 | A slave built for the wrong joint | The master will not enable (`WAIT_SLAVES`); the log names it | does not start | reflash that board |
 | Commands resume with an input pushed | Stays stopped (`WAIT_NEUTRAL`) | — | centre the inputs |
@@ -117,7 +118,9 @@ pio run -e slave_wrist_b -t upload
 
 **Label each slave board** with its joint. If a board ends up in the wrong place, the master refuses to enable and names it.
 
-A slave's USB port prints one line twice a second, for example `shoulder 0x10 fw 1.2.0  ENABLED  pwm  51  23.4 rpm  pos  1234  bad 0`. Open it with `pio device monitor -e slave_shoulder` to check that board on the bench. The master's serial line is binary: use `tools/arm_joint_test.py` or the driver's logs instead.
+A slave's USB port prints one line twice a second, for example `shoulder 0x10 fw 1.3.0  ENABLED  pwm  51  23.4 rpm  pos  1234  bad 0`. Open it with `pio device monitor -e slave_shoulder` to check that board on the bench. The master's serial line is binary: use `tools/arm_joint_test.py` or the driver's logs instead.
+
+Version 1.3.0 adds the safety fixes for the physical bench: a failed I2C exchange stops all four motors at once (not after the 100 ms slave timeout), slave faults are latched until an e-stop even if the slave clears them first, every command carries a joint ID so a mis-flashed board cannot be driven by address alone, and the master clears a stuck I2C bus at boot.
 
 ### 2. Arm computer (Ubuntu 22.04 + ROS 2 Humble)
 
@@ -172,7 +175,7 @@ The arm log shows every state change and every slave problem by name, for exampl
    ```bash
    python3 ~/rover_pilot_remastered/tools/arm_joint_test.py /dev/arm-master
    ```
-   It waits until the master and all four slaves are ready, then turns each motor positive and back at 20 % for 1 s. It then pitches the wrist up and back, and rolls it positive and back. Every line shows the firmware version (it must say **fw 1.2.0**) and the PWM, rpm and encoder count of each motor. Check each step:
+   It waits until the master and all four slaves are ready, then turns each motor positive and back at 20 % for 1 s. It then pitches the wrist up and back, and rolls it positive and back. Every line shows the firmware version (it must say **fw 1.3.0** on the master and all four slaves) and the PWM, rpm and encoder count of each motor. Check each step:
    - **The named motor moves.** If another motor moves, that board got the wrong environment, or its address is wrong.
    - **Positive is the positive direction.** Shoulder and elbow should go up. Wrist pitch should go up. Wrist roll should turn the auger its drilling way. If one is reversed, flip that joint's `forward_level` in `config.h`.
    - **The count rises while the PWM is positive.** If it falls, set `encoder_reversed`. With the encoder reversed and `ENCODER_FAULT_CHECKS 1`, the slave stops itself after 0.3 s with "turning against its PWM".
@@ -237,10 +240,11 @@ Add `-p no:launch_testing -p no:launch_ros` to pytest if ROS's own pytest plugin
 | `0x06` ARM_INFO | master → PC | 1 Hz | per motor: max rpm ×10, counts per rev ×100, slave firmware version, slave reset reason |
 
 **I2C (master ↔ each slave), every 20 ms:**
-- The master writes an 8-byte command: version, `0x10`, seq, flags, target in 0.1 rpm, CRC-16.
+- The master writes an 8-byte command: version, `0x10`, seq, flags (bit 0 = e-stop, **bits 4–5 = joint 0–3**), target in 0.1 rpm, CRC-16. A slave rejects any frame whose joint is not its own (`rx_bad`), so a board flashed with the wrong environment cannot drive its motor even if two boards share an address.
 - It then reads a 30-byte status: version, `0x11`, counter, state, faults, joint, PWM, speed, count, rx_bad, command age, max rpm, counts per rev, version, reset reason, CRC-16.
 - The 30-byte status fits the ESP32's 32-byte slave FIFO. An ESP32 slave cannot stretch the clock, so each answer is the snapshot it prepared after the previous read, at most one cycle old.
 - The counter advances every 10 ms, so a slave whose loop hangs but whose I2C still answers counts as lost.
+- A failed write or read/CRC is a link fault **immediately**: the master enters FAULT and stops all four motors in the same bus cycle (and makes one best-effort e-stop write to the slave that failed).
 
 States: `BOOT`, `NO_COMMAND`, `ESTOP`, `WAIT_NEUTRAL`, `ENABLED`, `FAULT`, `WAIT_SLAVES` (master only). The slaves get the e-stop flag whenever the master is not `ENABLED`, and zero targets until all four have followed it into `ENABLED`, so the two wrist motors always start together.
 

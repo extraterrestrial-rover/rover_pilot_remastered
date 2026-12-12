@@ -38,9 +38,9 @@ STATUS = protocol.ArmStatus(
 INFO = (protocol.MotorInfo(117.0, 1425.1, (1, 0, 0), 1), protocol.MotorInfo(117.0, 1425.1, (1, 0, 0), 1),
         protocol.MotorInfo(312.0, 537.7, (1, 0, 0), 3), protocol.MotorInfo(0.0, 0.0, (0, 0, 0), 0))
 SLAVE_COMMANDS = [
-    ('neutral', protocol.SlaveCommand(0, False, 0.0)),
-    ('reverse', protocol.SlaveCommand(77, False, -58.5)),
-    ('estop', protocol.SlaveCommand(255, True, 0.0)),
+    ('neutral', protocol.SlaveCommand(0, False, 0.0, 0)),
+    ('reverse', protocol.SlaveCommand(77, False, -58.5, 1)),
+    ('estop', protocol.SlaveCommand(255, True, 0.0, 3)),
 ]
 SLAVE_STATUS = protocol.SlaveStatus(counter=42, state=protocol.ENABLED, faults=0, joint=2, pwm=-128, velocity_rpm=-58.5,
                                     position=-123456, rx_bad=7, command_age_ms=15, max_rpm=117.0, counts_per_rev=1425.1,
@@ -63,7 +63,8 @@ def build() -> dict:
         'info': {'seq': 8, 'payload': info_payload.hex(),
                  'wire': protocol.encode_packet(protocol.TYPE_ARM_INFO, 8, info_payload).hex()},
         'slave_commands': [{'name': name, 'seq': command.seq, 'estop': command.estop, 'target_rpm': command.target_rpm,
-                            'frame': protocol.slave_command_frame(command).hex()} for name, command in SLAVE_COMMANDS],
+                            'joint': command.joint, 'frame': protocol.slave_command_frame(command).hex()}
+                           for name, command in SLAVE_COMMANDS],
         'slave_status': {'frame': protocol.slave_status_frame(SLAVE_STATUS).hex()},
     }
 
@@ -77,7 +78,7 @@ def render_header(vectors: dict) -> str:
              '#pragma once', '#include <stddef.h>', '#include <stdint.h>', '',
              f"static const uint16_t kCrcCheck = 0x{vectors['crc_check']['crc']:04X};  // crc16(\"123456789\")", '',
              'struct CommandVector { const char* name; uint8_t seq; bool estop; float targets[4]; const uint8_t* wire; size_t wire_len; };',
-             'struct SlaveCommandVector { const char* name; uint8_t seq; bool estop; float target; const uint8_t* frame; };', '']
+             'struct SlaveCommandVector { const char* name; uint8_t seq; bool estop; float target; uint8_t joint; const uint8_t* frame; };', '']
     for command in vectors['commands']:
         lines.append(f"static const uint8_t kWire_{command['name']}[] = {{{c_bytes(command['wire'])}}};")
     lines += ['', 'static const CommandVector kCommandVectors[] = {']
@@ -91,7 +92,7 @@ def render_header(vectors: dict) -> str:
     lines += ['', 'static const SlaveCommandVector kSlaveCommandVectors[] = {']
     for command in vectors['slave_commands']:
         lines.append(f"    {{\"{command['name']}\", {command['seq']}, {str(command['estop']).lower()}, {command['target_rpm']:.1f}f, "
-                     f"kSlaveFrame_{command['name']}}},")
+                     f"{command['joint']}, kSlaveFrame_{command['name']}}},")
     lines += ['};', '',
               f"static const uint8_t kStatusSeq = {vectors['status']['seq']};",
               f"static const uint8_t kStatusWire[] = {{{c_bytes(vectors['status']['wire'])}}};",

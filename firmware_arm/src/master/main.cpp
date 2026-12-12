@@ -44,15 +44,17 @@ void read_serial(uint32_t now_ms) {
   }
 }
 
-void exchange(int motor, uint32_t now_ms) {
-  const uint8_t address = kJoints[motor].i2c_address;
-  arm::SlaveCommand command = master.slave_command(motor);
-  command.seq = bus_seq;
+bool write_command(uint8_t address, const arm::SlaveCommand& command) {
   uint8_t frame[arm::kI2cCommandSize];
   arm::encode_slave_command(command, frame);
   Wire.beginTransmission(address);
   Wire.write(frame, sizeof(frame));
-  if (Wire.endTransmission(true) != 0) {
+  return Wire.endTransmission(true) == 0;
+}
+
+void exchange(int motor, const arm::SlaveCommand& command, uint32_t now_ms) {
+  const uint8_t address = kJoints[motor].i2c_address;
+  if (!write_command(address, command)) {
     master.on_slave_error(motor);
     return;
   }
@@ -67,15 +69,31 @@ void exchange(int motor, uint32_t now_ms) {
   arm::SlaveStatus status;
   if (received == sizeof(reply) && length == sizeof(reply) && arm::parse_slave_status(reply, length, status)) {
     master.on_slave_status(motor, status, now_ms);
-  } else {
-    master.on_slave_error(motor);
+    return;
   }
+  master.on_slave_error(motor);
+  // The slave may have taken the command even though its answer was lost, so try to stop it before its own 100 ms
+  // command timeout does. Best effort: the busy check at the start of the next cycle shows if the bus is still down.
+  const arm::SlaveCommand stop = {command.seq, true, 0, command.joint};
+  write_command(address, stop);
 }
 
 void bus_cycle(uint32_t now_ms) {
+  read_serial(now_ms);
+  // Snapshot the four motion targets at the cycle boundary: a normal command arriving between the wrist_a and wrist_b
+  // exchanges must not give the two bevel motors different targets for one cycle.
+  arm::SlaveCommand snapshot[arm::kMotors];
+  for (int motor = 0; motor < arm::kMotors; motor++) {
+    snapshot[motor] = master.slave_command(motor);
+    snapshot[motor].seq = bus_seq;
+  }
   for (int motor = 0; motor < arm::kMotors; motor++) {
     read_serial(now_ms);  // an e-stop arriving mid-cycle reaches the remaining slaves in this same cycle
-    exchange(motor, now_ms);
+    // E-stop still takes effect at once: if the master left ENABLED (e-stop, timeout or exchange fault), the
+    // remaining slaves get the live stop command instead of the snapshot taken at the start of the cycle.
+    arm::SlaveCommand command = master.motors_enabled() ? snapshot[motor] : master.slave_command(motor);
+    command.seq = bus_seq;
+    exchange(motor, command, now_ms);
   }
   bus_seq++;
 }
@@ -140,6 +158,29 @@ void send_info() {
   send(arm::kTypeArmInfo, payload, sizeof(payload));
 }
 
+// A slave that reset while it was holding SDA low can wedge the bus across a master reset. Clock SCL up to nine times
+// while SDA is low until the slave lets go, then generate a STOP. Run before Wire.begin().
+void i2c_bus_clear() {
+  pinMode(I2C_SDA_PIN, INPUT_PULLUP);
+  pinMode(I2C_SCL_PIN, OUTPUT);
+  digitalWrite(I2C_SCL_PIN, HIGH);
+  delayMicroseconds(5);
+  for (int pulse = 0; pulse < 9 && digitalRead(I2C_SDA_PIN) == LOW; pulse++) {
+    digitalWrite(I2C_SCL_PIN, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+  }
+  pinMode(I2C_SDA_PIN, OUTPUT);
+  digitalWrite(I2C_SDA_PIN, LOW);
+  delayMicroseconds(5);
+  digitalWrite(I2C_SCL_PIN, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(I2C_SDA_PIN, HIGH);
+  delayMicroseconds(5);
+  pinMode(I2C_SDA_PIN, INPUT_PULLUP);
+}
+
 }  // namespace
 
 void setup() {
@@ -153,7 +194,11 @@ void setup() {
   pinMode(STATUS_LED_PIN, OUTPUT);
   reset_reason = static_cast<uint8_t>(esp_reset_reason());
   Serial.begin(SERIAL_BAUD);
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ);
+  i2c_bus_clear();
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ)) break;
+    delay(50);  // the bus may still be settling; try again rather than run with no I2C master
+  }
   Wire.setTimeOut(I2C_TIMEOUT_MS);
   enableLoopWDT();  // a hung loop resets the ESP32; the slaves stop on their own timeout meanwhile
 #if ESP_ARDUINO_VERSION_MAJOR >= 3

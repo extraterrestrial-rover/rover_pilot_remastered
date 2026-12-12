@@ -11,7 +11,7 @@ Serial packets:
                     faults, PWM, speed, encoder position and I2C error count
   0x06 ARM_INFO     master -> PC, 1 Hz: per motor the slave's calibration (max rpm, encoder counts per rev) and version
 I2C frames (fixed size, CRC-16 like the serial packets):
-  0x10 slave command  master -> slave: seq, flags (bit 0 = e-stop), target in 0.1 rpm
+  0x10 slave command  master -> slave: seq, flags (bit 0 = e-stop, bits 4-5 = joint), target in 0.1 rpm
   0x11 slave status   slave -> master: counter, state, faults, joint, PWM, speed, position, counters, calibration
 """
 from __future__ import annotations
@@ -27,6 +27,7 @@ TYPE_ARM_COMMAND = 0x83
 I2C_TYPE_COMMAND = 0x10
 I2C_TYPE_STATUS = 0x11
 FLAG_ESTOP = 0x01
+FLAG_JOINT_SHIFT, FLAG_JOINT_MASK = 4, 0x30  # slave command flags: the joint this frame is for (0..3)
 STATUS_FLAG_SLAVES_READY = 0x01
 MAX_PACKET = 96  # decoded bytes: header + payload + CRC
 MOTORS = ('shoulder', 'elbow', 'wrist_a', 'wrist_b')
@@ -284,6 +285,7 @@ class SlaveCommand:
     seq: int
     estop: bool
     target_rpm: float
+    joint: int = 0  # 0..3: a slave ignores a frame built for another joint
 
 
 @dataclass(frozen=True)
@@ -312,17 +314,18 @@ def _crc_ok(frame: bytes) -> bool:
 
 
 def slave_command_frame(command: SlaveCommand) -> bytes:
-    return _with_crc(_I2C_COMMAND.pack(PROTOCOL_VERSION, I2C_TYPE_COMMAND, command.seq & 0xFF,
-                                       FLAG_ESTOP if command.estop else 0, _decirpm(command.target_rpm)))
+    flags = (FLAG_ESTOP if command.estop else 0) | ((command.joint << FLAG_JOINT_SHIFT) & FLAG_JOINT_MASK)
+    return _with_crc(_I2C_COMMAND.pack(PROTOCOL_VERSION, I2C_TYPE_COMMAND, command.seq & 0xFF, flags,
+                                       _decirpm(command.target_rpm)))
 
 
 def parse_slave_command_frame(frame: bytes) -> SlaveCommand | None:
     if len(frame) != I2C_COMMAND_SIZE or not _crc_ok(frame):
         return None
     version, kind, seq, flags, target = _I2C_COMMAND.unpack_from(frame)
-    if version != PROTOCOL_VERSION or kind != I2C_TYPE_COMMAND or flags & ~FLAG_ESTOP:
+    if version != PROTOCOL_VERSION or kind != I2C_TYPE_COMMAND or flags & ~(FLAG_ESTOP | FLAG_JOINT_MASK):
         return None
-    return SlaveCommand(seq, bool(flags & FLAG_ESTOP), target / 10)
+    return SlaveCommand(seq, bool(flags & FLAG_ESTOP), target / 10, (flags & FLAG_JOINT_MASK) >> FLAG_JOINT_SHIFT)
 
 
 def slave_status_frame(status: SlaveStatus) -> bytes:

@@ -160,7 +160,8 @@ size_t encode_slave_command(const SlaveCommand& command, uint8_t* out) {
   out[0] = kProtocolVersion;
   out[1] = kI2cTypeCommand;
   out[2] = command.seq;
-  out[3] = command.estop ? kFlagEstop : 0;
+  out[3] = static_cast<uint8_t>((command.estop ? kFlagEstop : 0) |
+                                ((command.joint << kJointIdShift) & kJointIdMask));
   put_u16(out + 4, static_cast<uint16_t>(command.target_decirpm));
   put_u16(out + 6, crc16(out, 6));
   return kI2cCommandSize;
@@ -168,10 +169,11 @@ size_t encode_slave_command(const SlaveCommand& command, uint8_t* out) {
 
 bool parse_slave_command(const uint8_t* in, size_t len, SlaveCommand& command) {
   if (len != kI2cCommandSize || crc16(in, 6) != get_u16(in + 6)) return false;
-  if (in[0] != kProtocolVersion || in[1] != kI2cTypeCommand || (in[3] & ~kFlagEstop)) return false;
+  if (in[0] != kProtocolVersion || in[1] != kI2cTypeCommand || (in[3] & ~(kFlagEstop | kJointIdMask))) return false;
   command.seq = in[2];
   command.estop = (in[3] & kFlagEstop) != 0;
   command.target_decirpm = get_i16(in + 4);
+  command.joint = static_cast<uint8_t>((in[3] & kJointIdMask) >> kJointIdShift);
   return true;
 }
 
@@ -232,11 +234,28 @@ void ArmMaster::latch() {
   }
 }
 
+void ArmMaster::latch_slave_faults() {
+  if (state_ == State::Estop) return;  // an e-stop is the operator's acknowledgment: do not re-latch stale frames
+  for (int motor = 0; motor < kMotors; motor++) {
+    if (have_status_[motor]) latched_slave_[motor] = static_cast<uint8_t>(latched_slave_[motor] | status_[motor].faults);
+  }
+}
+
+bool ArmMaster::any_latched_slave_fault() const {
+  for (int motor = 0; motor < kMotors; motor++) {
+    if (latched_slave_[motor] != 0) return true;
+  }
+  return false;
+}
+
 void ArmMaster::evaluate_links(uint32_t now_ms) {
   const bool settled = state_ == State::Enabled && elapsed_ms(now_ms, enabled_since_ms_) > config_.enable_grace_ms;
   for (int motor = 0; motor < kMotors; motor++) {
     uint8_t faults = 0;
-    if (!have_status_[motor] || elapsed_ms(now_ms, last_fresh_ms_[motor]) > config_.slave_timeout_ms) faults |= kLinkLost;
+    if (exchange_failed_[motor] || !have_status_[motor] ||
+        elapsed_ms(now_ms, last_fresh_ms_[motor]) > config_.slave_timeout_ms) {
+      faults |= kLinkLost;
+    }
     if (have_status_[motor]) {
       const SlaveStatus& status = status_[motor];
       if (status.joint != motor) faults |= kLinkWrongJoint;
@@ -287,6 +306,12 @@ void ArmMaster::on_command(const ArmCommand& command, uint32_t now_ms) {
       stop(State::WaitNeutral);
       return;
     }
+    // A slave fault seen earlier (for example during a command timeout) must be acknowledged with an e-stop before
+    // motion resumes, even if the slave has since cleared its own latch.
+    if (any_latched_slave_fault()) {
+      stop(State::Fault);
+      return;
+    }
     evaluate_links(now_ms);
     if (any_link_fault()) {
       stop(State::WaitSlaves);
@@ -302,10 +327,19 @@ void ArmMaster::on_slave_status(int motor, const SlaveStatus& status, uint32_t n
   if (!have_status_[motor] || status.counter != status_[motor].counter) last_fresh_ms_[motor] = now_ms;
   status_[motor] = status;
   have_status_[motor] = true;
+  exchange_failed_[motor] = false;
 }
 
 void ArmMaster::on_slave_error(int motor) {
   if (errors_[motor] < 0xFFFF) errors_[motor]++;
+  // A failed exchange is a link fault at once, not after SLAVE_TIMEOUT_MS: the slave may still be driving with the
+  // last target it received while its answers are lost. Stopping all four now keeps the bevel-gear wrist together.
+  exchange_failed_[motor] = true;
+  link_faults_[motor] = static_cast<uint8_t>(link_faults_[motor] | kLinkLost);
+  if (state_ == State::Enabled) {
+    stop(State::Fault);
+    latch();  // keep the reason even if an e-stop arrives before the next update()
+  }
 }
 
 void ArmMaster::update(uint32_t now_ms) {
@@ -316,10 +350,13 @@ void ArmMaster::update(uint32_t now_ms) {
   evaluate_links(now_ms);
   if (state_ == State::Enabled && any_link_fault()) stop(State::Fault);
   if (state_ == State::Fault) latch();
+  latch_slave_faults();
 }
 
 SlaveCommand ArmMaster::slave_command(int motor) const {
-  SlaveCommand command = {0, true, 0};  // slaves are enabled only while the master is
+  // The joint is always stamped, even in a stop frame: a board flashed for another joint rejects the frame and stays
+  // in its own timeout, rather than acting on a command addressed to the motor at its address.
+  SlaveCommand command = {0, true, 0, static_cast<uint8_t>(motor)};
   if (state_ == State::Enabled) {
     command.estop = false;
     // Hold every motor until all four slaves follow, so the bevel-gear pair always starts together.

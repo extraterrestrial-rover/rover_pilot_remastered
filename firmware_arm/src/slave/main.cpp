@@ -71,7 +71,8 @@ inline uint32_t IRAM_ATTR read_pin(uint8_t pin) {
 
 void IRAM_ATTR on_encoder_edge() {
   // Index: previous AB state * 4 + new AB state. 00 -> 01 -> 11 -> 10 counts up; impossible jumps count 0.
-  static const int8_t kStep[16] = {0, 1, -1, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, -1, 1, 0};
+  // DRAM_ATTR: the ISR must not read this table from flash while the flash cache is disabled (e.g. an OTA write).
+  static const DRAM_ATTR int8_t kStep[16] = {0, 1, -1, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, -1, 1, 0};
   const uint8_t state = static_cast<uint8_t>((read_pin(kPins.encoder_a_pin) << 1) | read_pin(kPins.encoder_b_pin));
   encoder_count = encoder_count + kStep[(encoder_state << 2) | state];
   encoder_state = state;
@@ -110,6 +111,7 @@ void on_receive(int) {
 
 // On the ESP32 (no clock stretching) the bytes written here are what the master gets on its *next* read. The master
 // reads every bus cycle, so the status it sees is at most one cycle old; the frame counter shows it is still fresh.
+// This is the Arduino core 2.x behaviour that platformio.ini pins (espressif32 7.0.1); core 3.x changes it.
 void on_request() {
   uint8_t frame[arm::kI2cStatusSize];
   portENTER_CRITICAL(&frame_lock);
@@ -197,7 +199,10 @@ void setup() {
   publish_status(millis());
   Wire.onReceive(on_receive);
   Wire.onRequest(on_request);
-  Wire.begin(kJoint.i2c_address, I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ);
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (Wire.begin(kJoint.i2c_address, I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ)) break;
+    delay(50);
+  }
 #if CONFIG_IDF_TARGET_ESP32
   Wire.slaveWrite(status_frame, sizeof(status_frame));  // the answer to the master's first read
 #endif
@@ -220,7 +225,9 @@ void loop() {
   portEXIT_CRITICAL(&frame_lock);
   if (pending) {
     arm::SlaveCommand command;
-    if (arm::parse_slave_command(frame, sizeof(frame), command)) {
+    // A frame built for another joint is a mis-flashed or mis-addressed board: ignore it completely. The master sees
+    // the reported joint mismatch and stops the arm; this slave also stops on its own 100 ms command timeout.
+    if (arm::parse_slave_command(frame, sizeof(frame), command) && command.joint == SLAVE_JOINT) {
       controller.on_command(command.estop, command.target_decirpm, now_ms);
       if (!controller.motor_enabled()) drive_motor(0);  // stops take effect immediately
     } else if (rx_bad < 0xFFFF) {

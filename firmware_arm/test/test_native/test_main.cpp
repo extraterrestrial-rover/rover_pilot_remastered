@@ -127,7 +127,7 @@ void test_status_and_info_encoding_match_python() {
 
 void test_i2c_frames_match_python_and_round_trip() {
   for (const SlaveCommandVector& vector : kSlaveCommandVectors) {
-    const SlaveCommand cmd = {vector.seq, vector.estop, arm::rpm_to_decirpm(vector.target)};
+    const SlaveCommand cmd = {vector.seq, vector.estop, arm::rpm_to_decirpm(vector.target), vector.joint};
     uint8_t frame[arm::kI2cCommandSize];
     TEST_ASSERT_EQUAL(arm::kI2cCommandSize, arm::encode_slave_command(cmd, frame));
     TEST_ASSERT_EQUAL_MEMORY_MESSAGE(vector.frame, frame, sizeof(frame), vector.name);
@@ -135,6 +135,7 @@ void test_i2c_frames_match_python_and_round_trip() {
     TEST_ASSERT_TRUE(arm::parse_slave_command(vector.frame, arm::kI2cCommandSize, parsed));
     TEST_ASSERT_EQUAL(vector.seq, parsed.seq);
     TEST_ASSERT_EQUAL(vector.estop, parsed.estop);
+    TEST_ASSERT_EQUAL(vector.joint, parsed.joint);
     TEST_ASSERT_EQUAL(cmd.target_decirpm, parsed.target_decirpm);
   }
   SlaveStatus status = {42, State::Enabled, 0, 2, -128, -585, -123456, 7, 15, 1170, 142510, {1, 0, 0}, 1};
@@ -165,14 +166,32 @@ void test_bad_i2c_frames_are_rejected() {
   memcpy(command_frame, kSlaveFrame_reverse, sizeof(command_frame));
   command_frame[4] ^= 0x01;
   TEST_ASSERT_FALSE(arm::parse_slave_command(command_frame, sizeof(command_frame), cmd));
-  // Reserved flag bits set (with a valid CRC): rejected.
-  const SlaveCommand reserved = {1, false, 0};
+  // Reserved flag bits set (with a valid CRC): rejected. Bits 4-5 are the joint and are not reserved.
+  const SlaveCommand reserved = {1, false, 0, 0};
   arm::encode_slave_command(reserved, command_frame);
   command_frame[3] = 0x02;
   const uint16_t crc = arm::crc16(command_frame, 6);
   command_frame[6] = static_cast<uint8_t>(crc & 0xFF);
   command_frame[7] = static_cast<uint8_t>(crc >> 8);
   TEST_ASSERT_FALSE(arm::parse_slave_command(command_frame, sizeof(command_frame), cmd));
+}
+
+void test_joint_id_is_encoded_in_the_command_flags() {
+  for (uint8_t joint = 0; joint < arm::kMotors; joint++) {
+    for (int e = 0; e < 2; e++) {
+      const bool estop = e != 0;
+      const SlaveCommand cmd = {9, estop, -123, joint};
+      uint8_t frame[arm::kI2cCommandSize];
+      arm::encode_slave_command(cmd, frame);
+      TEST_ASSERT_EQUAL_HEX8(static_cast<uint8_t>(joint << arm::kJointIdShift), frame[3] & arm::kJointIdMask);
+      TEST_ASSERT_EQUAL(estop ? arm::kFlagEstop : 0, frame[3] & arm::kFlagEstop);
+      SlaveCommand parsed;
+      TEST_ASSERT_TRUE(arm::parse_slave_command(frame, sizeof(frame), parsed));
+      TEST_ASSERT_EQUAL(joint, parsed.joint);
+      TEST_ASSERT_EQUAL(estop, parsed.estop);
+      TEST_ASSERT_EQUAL(-123, parsed.target_decirpm);
+    }
+  }
 }
 
 void test_garbage_and_corruption_never_produce_a_command() {
@@ -288,6 +307,56 @@ void test_a_lost_slave_stops_everything_and_latches_fault() {
   TEST_ASSERT_EQUAL(State::Fault, master.state());
   master.on_command(command(true, 0, 0, 0, 0), now + 40);
   master.on_command(command(false, 0, 0, 0, 0), now + 50);
+  TEST_ASSERT_EQUAL(State::Enabled, master.state());
+}
+
+void test_one_failed_exchange_stops_everything_at_once() {
+  ArmMaster master(kMasterConfig);
+  uint32_t now = enable(master, 0);
+  master.on_command(command(false, 500, 500, 500, 500), now);
+  master.update(now);
+  TEST_ASSERT_EQUAL(State::Enabled, master.state());
+  // One NACK / short read / bad CRC on one slave: no waiting for SLAVE_TIMEOUT_MS.
+  master.on_slave_error(1);
+  TEST_ASSERT_EQUAL(State::Fault, master.state());
+  for (int motor = 0; motor < arm::kMotors; motor++) {
+    TEST_ASSERT_TRUE(master.slave_command(motor).estop);
+    TEST_ASSERT_EQUAL(0, master.slave_command(motor).target_decirpm);
+  }
+  master.update(now + 1);
+  TEST_ASSERT_EQUAL_HEX8(arm::kLinkLost, master.link_faults(1));
+  TEST_ASSERT_EQUAL_HEX8(0, master.link_faults(0));
+  // A good frame from that slave clears the live "lost" bit, but the master stays latched in Fault until an e-stop.
+  master.on_slave_status(1, slave(1, State::Enabled, 2), now + 2);
+  master.update(now + 2);
+  TEST_ASSERT_EQUAL(State::Fault, master.state());
+  TEST_ASSERT_EQUAL_HEX8(arm::kLinkLost, master.link_faults(1));
+}
+
+void test_a_slave_fault_seen_while_not_enabled_is_latched_until_estop() {
+  ArmMaster master(kMasterConfig);
+  uint32_t now = enable(master, 0);
+  master.on_command(command(false, 500, 0, 0, 0), now);
+  // The PC goes quiet: NoCommand, all motors off. A slave reports a stall while the master is not ENABLED; the
+  // slave's own e-stop (from the master's idle stop frames) will clear it before the operator looks.
+  now += 400;
+  answer_all(master, State::Enabled, 3, now);
+  master.update(now);
+  TEST_ASSERT_EQUAL(State::NoCommand, master.state());
+  master.on_slave_status(2, slave(2, State::Fault, 4, arm::kSlaveFaultStall), now + 20);
+  master.update(now + 20);
+  TEST_ASSERT_EQUAL(State::NoCommand, master.state());
+  TEST_ASSERT_EQUAL_HEX8(arm::kSlaveFaultStall, master.slave_faults(2));  // remembered although not ENABLED
+  // The slave recovers, but a neutral release alone must not re-enable: the operator has to acknowledge with e-stop.
+  master.on_slave_status(2, slave(2, State::Estop, 5), now + 40);
+  master.update(now + 40);
+  master.on_command(command(false, 0, 0, 0, 0), now + 50);
+  TEST_ASSERT_EQUAL(State::Fault, master.state());
+  master.on_command(command(true, 0, 0, 0, 0), now + 60);
+  TEST_ASSERT_EQUAL(State::Estop, master.state());
+  TEST_ASSERT_EQUAL_HEX8(0, master.slave_faults(2));
+  answer_all(master, State::Estop, 6, now + 70);
+  master.on_command(command(false, 0, 0, 0, 0), now + 80);
   TEST_ASSERT_EQUAL(State::Enabled, master.state());
 }
 
@@ -545,11 +614,14 @@ int main(int, char**) {
   RUN_TEST(test_status_and_info_encoding_match_python);
   RUN_TEST(test_i2c_frames_match_python_and_round_trip);
   RUN_TEST(test_bad_i2c_frames_are_rejected);
+  RUN_TEST(test_joint_id_is_encoded_in_the_command_flags);
   RUN_TEST(test_garbage_and_corruption_never_produce_a_command);
   RUN_TEST(test_master_boots_stopped_and_sends_estop_to_the_slaves);
   RUN_TEST(test_release_waits_for_every_slave_without_latching);
   RUN_TEST(test_targets_reach_the_slaves_only_once_all_four_follow);
   RUN_TEST(test_a_lost_slave_stops_everything_and_latches_fault);
+  RUN_TEST(test_one_failed_exchange_stops_everything_at_once);
+  RUN_TEST(test_a_slave_fault_seen_while_not_enabled_is_latched_until_estop);
   RUN_TEST(test_a_frozen_slave_counter_counts_as_lost);
   RUN_TEST(test_a_slave_fault_stops_everything_and_stays_reported);
   RUN_TEST(test_a_slave_built_for_another_joint_is_refused);

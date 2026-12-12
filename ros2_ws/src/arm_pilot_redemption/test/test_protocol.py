@@ -45,13 +45,28 @@ def test_status_and_info_parse_from_the_shared_vectors(vectors):
 def test_i2c_frames_match_the_shared_vectors(vectors):
     for vector in vectors['slave_commands']:
         command = protocol.parse_slave_command_frame(bytes.fromhex(vector['frame']))
-        assert command == protocol.SlaveCommand(vector['seq'], vector['estop'], vector['target_rpm'])
+        assert command == protocol.SlaveCommand(vector['seq'], vector['estop'], vector['target_rpm'], vector['joint'])
         assert protocol.slave_command_frame(command).hex() == vector['frame']
     frame = bytes.fromhex(vectors['slave_status']['frame'])
     assert len(frame) == protocol.I2C_STATUS_SIZE <= 32  # the ESP32's I2C slave TX FIFO
     status = protocol.parse_slave_status_frame(frame)
     assert (status.joint, status.position, status.counts_per_rev, status.velocity_rpm) == (2, -123456, 1425.1, -58.5)
     assert protocol.slave_status_frame(status) == frame
+
+
+def test_the_command_flags_carry_the_joint_that_the_frame_is_for():
+    for joint in range(4):
+        for estop in (False, True):
+            command = protocol.SlaveCommand(1, estop, 12.3, joint)
+            frame = protocol.slave_command_frame(command)
+            assert frame[3] & protocol.FLAG_JOINT_MASK == joint << protocol.FLAG_JOINT_SHIFT
+            assert bool(frame[3] & protocol.FLAG_ESTOP) is estop
+            assert protocol.parse_slave_command_frame(frame) == command
+    # Bits outside e-stop and the joint are still reserved: a valid CRC does not make them acceptable.
+    frame = bytearray(protocol.slave_command_frame(protocol.SlaveCommand(1, False, 0.0, 0)))
+    frame[3] |= 0x02
+    frame[-2:] = int(protocol.crc16(frame[:-2])).to_bytes(2, 'little')
+    assert protocol.parse_slave_command_frame(bytes(frame)) is None
 
 
 def test_corrupted_or_empty_i2c_frames_are_rejected(vectors):

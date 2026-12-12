@@ -2,9 +2,10 @@
 
 It speaks the real serial protocol on a pseudo-terminal, and the master and slaves exchange real I2C frames (bytes,
 CRC included) every bus cycle. FakeMaster mirrors the firmware's arm::ArmMaster (neutral interlock, 300 ms command
-timeout, e-stop latch, slave link checks, latched FAULT); FakeSlave mirrors arm::JointController's safety rules with an
-ideal motor (no ramp, no speed loop: it turns at exactly its target). Like an ESP32 I2C slave, each slave's answer is
-the snapshot it prepared after the previous read.
+timeout, e-stop latch, immediate FAULT on a failed exchange, slave link checks and latched slave faults); FakeSlave
+mirrors arm::JointController's safety rules with an ideal motor (no ramp, no speed loop: it turns at exactly its
+target) and rejects a command frame built for another joint. Like an ESP32 I2C slave, each slave's answer is the
+snapshot it prepared after the previous read.
 
     ros2 run arm_pilot_redemption fake_arm --link /tmp/arm-master
     ros2 launch arm_pilot_redemption arm.launch.py port:=/tmp/arm-master
@@ -22,7 +23,7 @@ from pathlib import Path
 from arm_pilot_redemption import protocol
 from arm_pilot_redemption.protocol import BOOT, ENABLED, ESTOP, FAULT, NO_COMMAND, WAIT_NEUTRAL, WAIT_SLAVES
 
-FIRMWARE_VERSION = (1, 2, 0)  # firmware_arm/include/config.h FIRMWARE_VERSION_*: the version this simulator mirrors
+FIRMWARE_VERSION = (1, 3, 0)  # firmware_arm/include/config.h FIRMWARE_VERSION_*: the version this simulator mirrors
 MAX_RPM, COUNTS_PER_REV = 117.0, 1425.1  # config.h placeholder motors
 PWM_LIMIT = 0.35  # config.h PWM_LIMIT_PERCENT
 BUS_PERIOD_S, CONTROL_PERIOD_S, STATUS_PERIOD_S, INFO_PERIOD_S = 0.02, 0.01, 0.05, 1.0
@@ -46,6 +47,7 @@ class FakeMaster:
         self.link = [0] * 4
         self.latched_link = [0] * 4
         self.latched_slave = [0] * 4
+        self.exchange_failed = [False] * 4
         self.errors = [0] * 4
 
     def _stop(self, state: int) -> None:
@@ -57,11 +59,22 @@ class FakeMaster:
             if self.status[motor] is not None:
                 self.latched_slave[motor] |= self.status[motor].faults
 
+    def _latch_slave_faults(self) -> None:
+        """Remember slave-reported faults in every state except ESTOP (the operator's acknowledgment)."""
+        if self.state == ESTOP:
+            return
+        for motor, status in enumerate(self.status):
+            if status is not None:
+                self.latched_slave[motor] |= status.faults
+
+    def any_latched_slave_fault(self) -> bool:
+        return any(self.latched_slave)
+
     def evaluate_links(self, now_ms: int) -> None:
         settled = self.state == ENABLED and elapsed(now_ms, self.enabled_since_ms) > self.enable_grace_ms
         for motor, status in enumerate(self.status):
             faults = 0
-            if status is None or elapsed(now_ms, self.last_fresh_ms[motor]) > self.slave_timeout_ms:
+            if self.exchange_failed[motor] or status is None or elapsed(now_ms, self.last_fresh_ms[motor]) > self.slave_timeout_ms:
                 faults |= protocol.LINK_LOST
             if status is not None:
                 if status.joint != motor:
@@ -95,6 +108,9 @@ class FakeMaster:
                 self._stop(WAIT_NEUTRAL)
                 return
             self.evaluate_links(now_ms)
+            if self.any_latched_slave_fault():
+                self._stop(FAULT)
+                return
             if any(self.link):
                 self._stop(WAIT_SLAVES)
                 return
@@ -105,9 +121,15 @@ class FakeMaster:
         if self.status[motor] is None or status.counter != self.status[motor].counter:
             self.last_fresh_ms[motor] = now_ms
         self.status[motor] = status
+        self.exchange_failed[motor] = False
 
     def on_slave_error(self, motor: int) -> None:
         self.errors[motor] = min(0xFFFF, self.errors[motor] + 1)
+        self.exchange_failed[motor] = True
+        self.link[motor] |= protocol.LINK_LOST  # report it in this cycle's status, not only after the next update()
+        if self.state == ENABLED:
+            self._stop(FAULT)  # a failed exchange stops all four at once, not after slave_timeout_ms
+            self._latch()
 
     def update(self, now_ms: int) -> None:
         if self.state in (ENABLED, WAIT_NEUTRAL, WAIT_SLAVES) and self.last_command_ms is not None \
@@ -118,6 +140,7 @@ class FakeMaster:
             self._stop(FAULT)
         if self.state == FAULT:
             self._latch()
+        self._latch_slave_faults()
 
     def slave_command(self, motor: int) -> tuple[bool, float]:
         if self.state != ENABLED:
@@ -184,8 +207,8 @@ class FakeSlave:
         if not self.online:
             return None
         command = protocol.parse_slave_command_frame(frame)
-        if command is None:
-            self.rx_bad += 1
+        if command is None or command.joint != self.joint:
+            self.rx_bad += 1  # a frame for another joint must never drive this motor
         else:
             self.on_command(command.estop, command.target_rpm, now_ms)
         reply, self.reply = self.reply, self.status_frame(now_ms)  # the next read gets a snapshot taken now
@@ -226,7 +249,7 @@ class FakeArm:
     def bus_cycle(self, now_ms: int) -> None:
         for motor, slave in enumerate(self.slaves):
             estop, target = self.master.slave_command(motor)
-            frame = protocol.slave_command_frame(protocol.SlaveCommand(self.bus_seq, estop, target))
+            frame = protocol.slave_command_frame(protocol.SlaveCommand(self.bus_seq, estop, target, motor))
             reply = slave.exchange(frame, now_ms)
             status = protocol.parse_slave_status_frame(reply) if reply is not None else None
             if status is None:

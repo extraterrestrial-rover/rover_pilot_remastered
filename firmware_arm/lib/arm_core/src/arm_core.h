@@ -30,6 +30,15 @@ constexpr uint8_t kI2cTypeCommand = 0x10;  // master -> slave
 constexpr uint8_t kI2cTypeStatus = 0x11;   // slave -> master
 constexpr size_t kI2cCommandSize = 8;
 constexpr size_t kI2cStatusSize = 30;  // must fit the ESP32's 32-byte I2C slave TX FIFO
+// Slave command flags, bits 4-5: the joint the frame is for (0..3). A slave ignores a frame for another joint, so a
+// board flashed with the wrong environment cannot be driven by the address alone.
+constexpr uint8_t kJointIdShift = 4;
+constexpr uint8_t kJointIdMask = 0x30;
+
+static_assert(kI2cStatusSize <= 32, "the ESP32 I2C slave TX FIFO is 32 bytes");
+static_assert(kI2cCommandSize <= 32, "the ESP32 I2C slave RX FIFO is 32 bytes");
+static_assert(kStatusPayload + 5 <= kMaxPacket, "ARM_STATUS does not fit a serial packet");
+static_assert(kInfoPayload + 5 <= kMaxPacket, "ARM_INFO does not fit a serial packet");
 
 // Faults a slave detects itself (SlaveStatus::faults).
 constexpr uint8_t kSlaveFaultStall = 0x01;      // high PWM but the motor does not turn
@@ -101,6 +110,7 @@ struct SlaveCommand {
   uint8_t seq;
   bool estop;
   int16_t target_decirpm;
+  uint8_t joint;  // 0..3: the slave ignores a frame built for another joint (bits 4-5 of the flags byte)
 };
 // Writes kI2cCommandSize bytes.
 size_t encode_slave_command(const SlaveCommand& command, uint8_t* out);
@@ -157,6 +167,9 @@ class ArmMaster {
   bool slaves_ready() const;
   uint8_t link_faults(int motor) const { return static_cast<uint8_t>(link_faults_[motor] | latched_link_[motor]); }
   uint8_t slave_faults(int motor) const;
+  // True once any slave has reported a fault of its own that has not been acknowledged with an e-stop. The master
+  // refuses to enable while this is set, even if that slave has since recovered or stopped being heard from.
+  bool any_latched_slave_fault() const;
   bool has_status(int motor) const { return have_status_[motor]; }
   const SlaveStatus& status(int motor) const { return status_[motor]; }
   uint16_t errors(int motor) const { return errors_[motor]; }
@@ -167,6 +180,9 @@ class ArmMaster {
   bool any_link_fault() const;
   void stop(State reason);
   void latch();
+  // Records slave-reported faults in every state except Estop, so a fault that is cleared by the slave's own command
+  // timeout or by the master's stop frame is still remembered until the operator acknowledges it with an e-stop.
+  void latch_slave_faults();
 
   MasterConfig config_;
   State state_ = State::Boot;
@@ -180,6 +196,7 @@ class ArmMaster {
   uint8_t link_faults_[kMotors] = {0, 0, 0, 0};
   uint8_t latched_link_[kMotors] = {0, 0, 0, 0};
   uint8_t latched_slave_[kMotors] = {0, 0, 0, 0};
+  bool exchange_failed_[kMotors] = {false, false, false, false};  // set by on_slave_error, cleared by a good status
   uint16_t errors_[kMotors] = {0, 0, 0, 0};
 };
 

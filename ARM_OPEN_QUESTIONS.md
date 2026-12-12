@@ -33,8 +33,10 @@ Decisions still open for the arm, with what the code does until they are made. U
 | Control mode | Open loop, no PID: PWM in proportion to the joystick. Encoders are read and their count and speed reported to the laptop, but not used (`SPEED_CONTROL 0`, `ENCODERS_WIRED 1`) |
 | Electronics | 1 master ESP32 (USB to the PC) + 4 slave ESP32s, one per motor, on I2C; ESP32 DevKit V1 |
 | Bus length | Short, so 100 kHz with CRC-checked frames |
-| How a slave knows its joint and address | One PlatformIO environment per joint (`pio run -e slave_shoulder` and so on), built in at compile time. The master rejects a slave that reports another joint. (Chosen by Kiro, user to confirm) |
-| Lost slave | The master stops all four motors and latches FAULT; each slave also stops on its own after 100 ms without the master |
+| How a slave knows its joint and address | One PlatformIO environment per joint (`pio run -e slave_shoulder` and so on), built in at compile time. Every I2C command also carries the joint in flags bits 4–5, and a slave rejects a frame for another joint. The master rejects a slave that reports another joint. (Chosen by Kiro, user to confirm) |
+| Lost slave | A failed I2C exchange (NACK, short read or bad CRC) is a fault at once: the master stops all four motors and latches FAULT in the same bus cycle. A slave that keeps answering but whose counter froze is lost after 100 ms. Each slave also stops on its own after 100 ms without the master. |
+| Slave fault acknowledgment | The master latches slave-reported faults in every state except ESTOP and refuses to enable until the operator sends Circle then Options. The slave clears its own latch only on an e-stop, so a fault that races a timeout or joystick-loss e-stop cannot disappear unacknowledged. |
+| I2C bus recovery | At boot the master clocks SCL up to nine times while SDA is low and issues a STOP before `Wire.begin()`, to free a bus wedged by a slave that reset mid-transaction. Version 1.3.0 pins `espressif32@7.0.1` (Arduino core 2.0.17) because core 3.x changes the Wire slave behaviour. |
 | Controller layout | Left stick = shoulder, right stick = elbow, D-pad up/down = wrist pitch, D-pad left/right = wrist roll, L1 = slow, Circle = e-stop, Options = release |
 | Setup now | Not on the rover; the base station runs from a laptop |
 | Rover | Kept separate (own package, own firmware, own topics, own e-stop) |

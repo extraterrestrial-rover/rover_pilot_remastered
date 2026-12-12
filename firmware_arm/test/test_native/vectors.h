@@ -6,7 +6,7 @@
 static const uint16_t kCrcCheck = 0x29B1;  // crc16("123456789")
 
 struct CommandVector { const char* name; uint8_t seq; bool estop; float targets[4]; const uint8_t* wire; size_t wire_len; };
-struct SlaveCommandVector { const char* name; uint8_t seq; bool estop; float target; const uint8_t* frame; };
+struct SlaveCommandVector { const char* name; uint8_t seq; bool estop; float target; uint8_t joint; const uint8_t* frame; };
 
 static const uint8_t kWire_neutral[] = {0x03, 0x01, 0x83, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x03, 0xdc, 0x76, 0x00};
 static const uint8_t kWire_shoulder_full[] = {0x04, 0x01, 0x83, 0x01, 0x03, 0x92, 0x04, 0x01, 0x01, 0x01, 0x01, 0x01, 0x03, 0xcc, 0x97, 0x00};
@@ -21,13 +21,13 @@ static const CommandVector kCommandVectors[] = {
 };
 
 static const uint8_t kSlaveFrame_neutral[] = {0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0xea, 0x4f};
-static const uint8_t kSlaveFrame_reverse[] = {0x01, 0x10, 0x4d, 0x00, 0xb7, 0xfd, 0xd8, 0xa1};
-static const uint8_t kSlaveFrame_estop[] = {0x01, 0x10, 0xff, 0x01, 0x00, 0x00, 0x79, 0x33};
+static const uint8_t kSlaveFrame_reverse[] = {0x01, 0x10, 0x4d, 0x10, 0xb7, 0xfd, 0xbb, 0xe2};
+static const uint8_t kSlaveFrame_estop[] = {0x01, 0x10, 0xff, 0x31, 0x00, 0x00, 0xdc, 0xf6};
 
 static const SlaveCommandVector kSlaveCommandVectors[] = {
-    {"neutral", 0, false, 0.0f, kSlaveFrame_neutral},
-    {"reverse", 77, false, -58.5f, kSlaveFrame_reverse},
-    {"estop", 255, true, 0.0f, kSlaveFrame_estop},
+    {"neutral", 0, false, 0.0f, 0, kSlaveFrame_neutral},
+    {"reverse", 77, false, -58.5f, 1, kSlaveFrame_reverse},
+    {"estop", 255, true, 0.0f, 3, kSlaveFrame_estop},
 };
 
 static const uint8_t kStatusSeq = 7;
