@@ -1,5 +1,7 @@
 # rover_pilot_remastered
 
+> **The robotic arm** (MoveIt 2 + ros2_control, master/slave ESP32 firmware) is documented in [README_ARM.md](README_ARM.md).
+
 Safe drive control for the current rover: **one ESP32 driving four wheel motors**, a PS5 controller at the base station, ROS 2 Humble over the MikroTik link. It replaces the old `rover_pilot` drive path (`drive_node` + `ctrl.py` + the single-ESP32 firmware).
 
 ```text
