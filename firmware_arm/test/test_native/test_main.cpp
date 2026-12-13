@@ -14,13 +14,13 @@ using arm::SlaveCommand;
 using arm::SlaveStatus;
 using arm::State;
 
-static const arm::MasterConfig kMasterConfig = {300, 100, 200};
+static const arm::MasterConfig kMasterConfig = {300, 100, 200, {40, 40, 40, 40}};
 // Open loop, no ramp, no encoder checks unless a test turns them on.
 static const arm::JointConfig kOpenLoop = {117.0f, 1425.1f, 100, 0.0f, true, false, 0.5f, 2.0f, 0.3f,
-                                           0.7f, 0.05f, 0, 0.3f, 0.2f, 0, 1.0f};
+                                           0.7f, 0.05f, 0, 0.3f, 0.2f, 0, 1.0f, 60.0f, 10, 40};
 
 static ArmCommand command(bool estop, int16_t a, int16_t b, int16_t c, int16_t d) {
-  ArmCommand result = {estop, {a, b, c, d}};
+  ArmCommand result = {estop, false, {a, b, c, d}, {0, 0, 0, 0}};
   return result;
 }
 
@@ -127,7 +127,7 @@ void test_status_and_info_encoding_match_python() {
 
 void test_i2c_frames_match_python_and_round_trip() {
   for (const SlaveCommandVector& vector : kSlaveCommandVectors) {
-    const SlaveCommand cmd = {vector.seq, vector.estop, arm::rpm_to_decirpm(vector.target), vector.joint};
+    const SlaveCommand cmd = {vector.seq, vector.estop, arm::rpm_to_decirpm(vector.target), vector.joint, false, 0};
     uint8_t frame[arm::kI2cCommandSize];
     TEST_ASSERT_EQUAL(arm::kI2cCommandSize, arm::encode_slave_command(cmd, frame));
     TEST_ASSERT_EQUAL_MEMORY_MESSAGE(vector.frame, frame, sizeof(frame), vector.name);
@@ -167,7 +167,7 @@ void test_bad_i2c_frames_are_rejected() {
   command_frame[4] ^= 0x01;
   TEST_ASSERT_FALSE(arm::parse_slave_command(command_frame, sizeof(command_frame), cmd));
   // Reserved flag bits set (with a valid CRC): rejected. Bits 4-5 are the joint and are not reserved.
-  const SlaveCommand reserved = {1, false, 0, 0};
+  const SlaveCommand reserved = {1, false, 0, 0, false, 0};
   arm::encode_slave_command(reserved, command_frame);
   command_frame[3] = 0x02;
   const uint16_t crc = arm::crc16(command_frame, 6);
@@ -180,7 +180,7 @@ void test_joint_id_is_encoded_in_the_command_flags() {
   for (uint8_t joint = 0; joint < arm::kMotors; joint++) {
     for (int e = 0; e < 2; e++) {
       const bool estop = e != 0;
-      const SlaveCommand cmd = {9, estop, -123, joint};
+      const SlaveCommand cmd = {9, estop, -123, joint, false, 0};
       uint8_t frame[arm::kI2cCommandSize];
       arm::encode_slave_command(cmd, frame);
       TEST_ASSERT_EQUAL_HEX8(static_cast<uint8_t>(joint << arm::kJointIdShift), frame[3] & arm::kJointIdMask);
@@ -606,6 +606,121 @@ void test_millis_wraparound_is_handled() {
   TEST_ASSERT_EQUAL(State::Enabled, joint.state());
 }
 
+// ------------------------------------------------------------------------------------------------ position mode
+
+static ArmCommand position(int32_t a, int32_t b, int32_t c, int32_t d) {
+  ArmCommand result = {false, true, {0, 0, 0, 0}, {a, b, c, d}};
+  return result;
+}
+
+void test_position_frames_round_trip() {
+  SlaveCommand cmd = {9, false, -123, 2, true, -2000001};
+  uint8_t frame[arm::kI2cPositionCommandSize];
+  TEST_ASSERT_EQUAL(arm::kI2cPositionCommandSize, arm::encode_slave_command(cmd, frame));
+  SlaveCommand parsed;
+  TEST_ASSERT_TRUE(arm::parse_slave_command(frame, sizeof(frame), parsed));
+  TEST_ASSERT_TRUE(parsed.position_mode);
+  TEST_ASSERT_EQUAL(-2000001, parsed.target_counts);
+  TEST_ASSERT_EQUAL(-123, parsed.target_decirpm);
+  TEST_ASSERT_EQUAL(2, parsed.joint);
+  frame[5] ^= 0x01;
+  TEST_ASSERT_FALSE(arm::parse_slave_command(frame, sizeof(frame), parsed));
+  // A speed frame is still 8 bytes and still parses as speed.
+  SlaveCommand speed = {1, false, 50, 0, false, 0};
+  uint8_t short_frame[arm::kI2cPositionCommandSize];
+  TEST_ASSERT_EQUAL(arm::kI2cCommandSize, arm::encode_slave_command(speed, short_frame));
+  TEST_ASSERT_TRUE(arm::parse_slave_command(short_frame, arm::kI2cCommandSize, parsed));
+  TEST_ASSERT_FALSE(parsed.position_mode);
+  // Serial ARM_POSITION_COMMAND.
+  uint8_t payload[arm::kPositionCommandPayload] = {0};
+  payload[1 + 6 * 3] = 0x10;  // wrist_b target 16
+  payload[5 + 6 * 3] = 0x05;  // wrist_b feedforward 0.5 rpm
+  Packet packet = {arm::kTypeArmPositionCommand, 0, {}, arm::kPositionCommandPayload};
+  memcpy(packet.payload, payload, sizeof(payload));
+  ArmCommand serial;
+  TEST_ASSERT_TRUE(arm::parse_arm_command(packet, serial));
+  TEST_ASSERT_TRUE(serial.position_mode);
+  TEST_ASSERT_EQUAL(16, serial.target_counts[3]);
+  TEST_ASSERT_EQUAL(5, serial.target_decirpm[3]);
+}
+
+void test_joint_position_mode_moves_to_target_and_stops() {
+  arm::JointConfig config = kOpenLoop;
+  config.closed_loop = true;
+  JointController joint(config);
+  Motor motor;
+  uint32_t now = 0;
+  joint.update(now, 0);
+  joint.on_position_command(false, 3000, 0, now);  // far from where the motor is: refused
+  TEST_ASSERT_EQUAL(State::WaitNeutral, joint.state());
+  joint.on_position_command(false, 0, 0, now);  // where it is: enables
+  TEST_ASSERT_EQUAL(State::Enabled, joint.state());
+  TEST_ASSERT_TRUE(joint.position_mode());
+  for (; now < 6000; now += 10) {
+    joint.on_position_command(false, 3000, 0, now);  // a bit over two revolutions away
+    joint.update(now, static_cast<int32_t>(motor.counts));
+    motor.step(joint.pwm(), 0.8f, 10);  // a motor that only reaches 80 % of the open-loop speed
+  }
+  TEST_ASSERT_INT_WITHIN(15, 3000, static_cast<int32_t>(motor.counts));
+  TEST_ASSERT_EQUAL(0, joint.pwm());  // inside the deadband: motor off
+}
+
+void test_joint_mode_switch_needs_a_neutral_command() {
+  JointController joint(kOpenLoop);
+  joint.update(0, 500);
+  joint.on_command(false, 0, 0);
+  joint.on_command(false, 300, 10);
+  TEST_ASSERT_EQUAL(State::Enabled, joint.state());
+  joint.on_position_command(false, 5000, 0, 20);  // switch to position, but far away
+  TEST_ASSERT_EQUAL(State::WaitNeutral, joint.state());
+  TEST_ASSERT_EQUAL(0, joint.pwm());
+  joint.on_position_command(false, 520, 0, 30);  // within the neutral window of 40 counts
+  TEST_ASSERT_EQUAL(State::Enabled, joint.state());
+  joint.on_command(false, 200, 40);  // back to speed while moving: refused
+  TEST_ASSERT_EQUAL(State::WaitNeutral, joint.state());
+}
+
+void test_position_mode_without_an_encoder_never_moves() {
+  arm::JointConfig config = kOpenLoop;
+  config.encoder_fitted = false;
+  JointController joint(config);
+  joint.update(0, 0);
+  joint.on_position_command(false, 0, 0, 0);
+  joint.on_position_command(false, 4000, 100, 10);
+  joint.update(10, 0);
+  TEST_ASSERT_FALSE(joint.position_mode());
+  TEST_ASSERT_EQUAL(0, joint.pwm());
+}
+
+void test_master_position_mode_enables_only_where_the_arm_is() {
+  ArmMaster master(kMasterConfig);
+  for (int motor = 0; motor < arm::kMotors; motor++) {
+    SlaveStatus status = slave(motor, State::Estop, 1);
+    status.position = 1000 * (motor + 1);
+    master.on_slave_status(motor, status, 0);
+  }
+  master.on_command(position(1000, 2000, 3000, 9000), 10);  // wrist_b target far away
+  TEST_ASSERT_EQUAL(State::WaitNeutral, master.state());
+  master.on_command(position(1010, 1990, 3000, 4030), 20);
+  TEST_ASSERT_EQUAL(State::Enabled, master.state());
+  // Slaves still in ESTOP: each holds its own reported count, in position mode.
+  SlaveCommand held = master.slave_command(3);
+  TEST_ASSERT_TRUE(held.position_mode);
+  TEST_ASSERT_FALSE(held.estop);
+  TEST_ASSERT_EQUAL(4000, held.target_counts);
+  for (int motor = 0; motor < arm::kMotors; motor++) {
+    SlaveStatus status = slave(motor, State::Enabled, 2);
+    status.position = 1000 * (motor + 1);
+    master.on_slave_status(motor, status, 30);
+  }
+  master.update(30);
+  master.on_command(position(1500, 2000, 3000, 4000), 40);
+  TEST_ASSERT_EQUAL(1500, master.slave_command(0).target_counts);
+  // Switching to speed mode while moving is refused; at rest it is allowed.
+  master.on_command(command(false, 100, 0, 0, 0), 50);
+  TEST_ASSERT_EQUAL(State::WaitNeutral, master.state());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -637,5 +752,10 @@ int main(int, char**) {
   RUN_TEST(test_stall_is_detected_and_latched_until_an_estop);
   RUN_TEST(test_a_reversed_encoder_is_detected_before_it_runs_away);
   RUN_TEST(test_millis_wraparound_is_handled);
+  RUN_TEST(test_position_frames_round_trip);
+  RUN_TEST(test_joint_position_mode_moves_to_target_and_stops);
+  RUN_TEST(test_joint_mode_switch_needs_a_neutral_command);
+  RUN_TEST(test_position_mode_without_an_encoder_never_moves);
+  RUN_TEST(test_master_position_mode_enables_only_where_the_arm_is);
   return UNITY_END();
 }

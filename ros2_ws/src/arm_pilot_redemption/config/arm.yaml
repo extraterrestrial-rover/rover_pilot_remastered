@@ -5,15 +5,15 @@
   ros__parameters:
     # Gearmotor output rpm at full PWM, per motor (shoulder, elbow, wrist_a, wrist_b).
     # MUST equal max_rpm in firmware_arm/include/config.h (kJoints); the driver warns if not.
-    motor_max_rpm: [117.0, 117.0, 117.0, 117.0]   # PLACEHOLDER: goBILDA 5203 50.9:1
+    motor_max_rpm: [130.0, 180.0, 60.0, 60.0]   # goBILDA 5303 139:1, 5303 99.5:1, 5203 188:1 x2 (wrists on 24 V)
     # Full stick = this fraction of full PWM on every motor (0.35 = PWM 89). The firmware also clamps to
     # PWM_LIMIT_PERCENT in firmware_arm/include/config.h: keep this at or below it.
     pwm_limit: 0.35
     # Gearmotor output revolutions per joint revolution: everything between the goBILDA gearbox and the joint.
-    shoulder_ratio: 1.0        # PLACEHOLDER: worm gearbox ratio (x any belt/gear after it)
-    elbow_ratio: 1.0           # PLACEHOLDER: worm gearbox ratio
-    wrist_pitch_ratio: 1.0     # PLACEHOLDER: turns of each bevel motor per wrist pitch turn (both motors the same way)
-    wrist_roll_ratio: 1.0      # PLACEHOLDER: turns of each bevel motor per wrist roll (auger) turn (motors opposite)
+    shoulder_ratio: 50.0       # 50:1 worm gearbox after the gearmotor
+    elbow_ratio: 50.0          # 50:1 worm gearbox after the gearmotor
+    wrist_pitch_ratio: 1.0     # bevel gear driven directly by the motors; measure the tooth ratio and update
+    wrist_roll_ratio: 1.0      # the same, for roll (motors opposite ways)
     joint_cmd_topic: /arm/joint_cmd
     estop_topic: /arm/estop
 
@@ -64,3 +64,12 @@ arm_driver:
     estop_timeout_s: 0.5       # e-stop heartbeat older than this -> e-stop
     require_estop_heartbeat: true
     joint_states_topic: /arm/joint_states
+
+arm_mode_manager:
+  ros__parameters:
+    # ros2_control modes (launch/arm_moveit.launch.py). Hold the button; GameSir-T3 indices (see arm_teleop above).
+    mode_button: 3        # X, held 1 s: manual <-> autonomous
+    mode_hold_s: 1.0
+    zero_button: 4        # Y, held 2 s, manual mode only: the current pose becomes the URDF zero
+    zero_hold_s: 2.0
+    start_mode: manual

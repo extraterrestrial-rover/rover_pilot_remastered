@@ -23,8 +23,11 @@ from pathlib import Path
 from arm_pilot_redemption import protocol
 from arm_pilot_redemption.protocol import BOOT, ENABLED, ESTOP, FAULT, NO_COMMAND, WAIT_NEUTRAL, WAIT_SLAVES
 
-FIRMWARE_VERSION = (1, 3, 1)  # firmware_arm/include/config.h FIRMWARE_VERSION_*: the version this simulator mirrors
-MAX_RPM, COUNTS_PER_REV = 117.0, 1425.1  # config.h placeholder motors
+FIRMWARE_VERSION = (1, 4, 0)  # firmware_arm/include/config.h FIRMWARE_VERSION_*: the version this simulator mirrors
+MAX_RPM, COUNTS_PER_REV = 117.0, 1425.1  # the original placeholder motors (default, used by the older tests)
+# config.h kJoints: the real goBILDA motors (max rpm at PWM 255 on 24 V, counts per output rev, position deadband).
+REAL_MOTORS = ((130.0, 3895.9, 135), (180.0, 2786.2, 97), (60.0, 5281.1, 7), (60.0, 5281.1, 7))
+POSITION_KP = 60.0  # config.h POSITION_KP: rpm per output revolution of error
 PWM_LIMIT = 0.35  # config.h PWM_LIMIT_PERCENT
 BUS_PERIOD_S, CONTROL_PERIOD_S, STATUS_PERIOD_S, INFO_PERIOD_S = 0.02, 0.01, 0.05, 1.0
 
@@ -40,6 +43,9 @@ class FakeMaster:
         self.command_timeout_ms, self.slave_timeout_ms, self.enable_grace_ms = command_timeout_ms, slave_timeout_ms, enable_grace_ms
         self.state = BOOT
         self.targets = [0.0] * 4
+        self.position_mode = False
+        self.target_counts = [0] * 4
+        self.neutral_counts = [4 * 135, 4 * 97, 4 * 7, 4 * 7]  # config.h: 4 x position_deadband_counts
         self.last_command_ms: int | None = None
         self.enabled_since_ms = 0
         self.status: list[protocol.SlaveStatus | None] = [None] * 4
@@ -95,7 +101,14 @@ class FakeMaster:
         status = self.status[motor]
         return (status.faults if status is not None else 0) | self.latched_slave[motor]
 
-    def on_command(self, estop: bool, targets: tuple[float, ...], now_ms: int) -> None:
+    def neutral(self, targets: tuple[float, ...], position_mode: bool, counts: tuple[int, ...]) -> bool:
+        if not position_mode:
+            return all(target == 0.0 for target in targets)
+        return all(target == 0.0 and status is not None and abs(count - status.position) <= window
+                   for target, count, status, window in zip(targets, counts, self.status, self.neutral_counts))
+
+    def on_command(self, estop: bool, targets: tuple[float, ...], now_ms: int, position_mode: bool = False,
+                   counts: tuple[int, ...] = (0, 0, 0, 0)) -> None:
         self.last_command_ms = now_ms
         if estop:
             self._stop(ESTOP)
@@ -103,8 +116,12 @@ class FakeMaster:
             return
         if self.state == FAULT:
             return
+        neutral = self.neutral(targets, position_mode, counts)
+        if self.state == ENABLED and position_mode != self.position_mode and not neutral:
+            self._stop(WAIT_NEUTRAL)
+            return
         if self.state != ENABLED:
-            if any(target != 0.0 for target in targets):
+            if not neutral:
                 self._stop(WAIT_NEUTRAL)
                 return
             self.evaluate_links(now_ms)
@@ -115,7 +132,7 @@ class FakeMaster:
                 self._stop(WAIT_SLAVES)
                 return
             self.state, self.enabled_since_ms = ENABLED, now_ms
-        self.targets = list(targets)
+        self.targets, self.position_mode, self.target_counts = list(targets), position_mode, list(counts)
 
     def on_slave_status(self, motor: int, status: protocol.SlaveStatus, now_ms: int) -> None:
         if self.status[motor] is None or status.counter != self.status[motor].counter:
@@ -142,41 +159,61 @@ class FakeMaster:
             self._latch()
         self._latch_slave_faults()
 
-    def slave_command(self, motor: int) -> tuple[bool, float]:
+    def slave_command(self, motor: int) -> tuple[bool, float, bool, int]:
+        """(estop, target or feedforward rpm, position mode, target counts)."""
         if self.state != ENABLED:
-            return True, 0.0
-        return False, self.targets[motor] if self.slaves_ready() else 0.0
+            return True, 0.0, False, 0
+        ready = self.slaves_ready()
+        if self.position_mode:
+            held = self.status[motor].position if self.status[motor] is not None else 0
+            return False, self.targets[motor] if ready else 0.0, True, self.target_counts[motor] if ready else held
+        return False, self.targets[motor] if ready else 0.0, False, 0
 
 
 class FakeSlave:
     """Python twin of arm::JointController's safety rules, with an ideal motor."""
 
     def __init__(self, joint: int, max_rpm: float = MAX_RPM, counts_per_rev: float = COUNTS_PER_REV,
-                 command_timeout_ms: int = 100) -> None:
+                 command_timeout_ms: int = 100, deadband_counts: int = 10) -> None:
         self.joint, self.max_rpm, self.counts_per_rev, self.command_timeout_ms = joint, max_rpm, counts_per_rev, command_timeout_ms
+        self.deadband_counts = deadband_counts
         self.online = True  # False: does not answer on I2C (unplugged, unpowered, crashed)
         self.reported_joint = joint  # set to another joint to simulate a slave flashed with the wrong environment
         self.reboot(0)
 
     def reboot(self, now_ms: int) -> None:
         self.state, self.faults, self.target, self.position = BOOT, 0, 0.0, 0.0
+        self.position_mode, self.target_counts = False, 0
         self.counter, self.rx_bad, self.last_command_ms = 0, 0, None
         self.booted_ms = now_ms
         self.reply = self.status_frame(now_ms)  # Wire.slaveWrite() at boot
 
-    def on_command(self, estop: bool, target: float, now_ms: int) -> None:
+    def on_command(self, estop: bool, target: float, now_ms: int, position_mode: bool = False, counts: int = 0) -> None:
         self.last_command_ms = now_ms
         if estop:
             self.state, self.faults, self.target = ESTOP, 0, 0.0
             return
         if self.state == FAULT:
             return
+        neutral = target == 0.0 and (not position_mode or abs(counts - self.position) <= 4 * self.deadband_counts)
+        if self.state == ENABLED and position_mode != self.position_mode and not neutral:
+            self.state, self.target = WAIT_NEUTRAL, 0.0
+            return
         if self.state != ENABLED:
-            if target != 0.0:
+            if not neutral:
                 self.state, self.target = WAIT_NEUTRAL, 0.0
                 return
             self.state = ENABLED
-        self.target = target
+        self.target, self.position_mode, self.target_counts = target, position_mode, counts
+
+    def target_rpm(self) -> float:
+        """The firmware's position loop (feedforward + POSITION_KP * error in revolutions), or the speed target."""
+        if not self.position_mode:
+            return self.target
+        error = self.target_counts - self.position
+        if self.target == 0.0 and abs(error) <= self.deadband_counts:
+            return 0.0
+        return self.target + POSITION_KP * error / self.counts_per_rev
 
     def inject_fault(self, bits: int = protocol.SLAVE_FAULT_STALL) -> None:
         self.state, self.faults, self.target = FAULT, self.faults | bits, 0.0
@@ -190,11 +227,11 @@ class FakeSlave:
 
     def velocity(self) -> float:
         limit = self.max_rpm * PWM_LIMIT
-        return max(-limit, min(limit, self.target)) if self.state == ENABLED else 0.0
+        return max(-limit, min(limit, self.target_rpm())) if self.state == ENABLED else 0.0
 
     def pwm(self) -> int:
         limit = round(PWM_LIMIT * 255)  # the firmware's hard cap: 89
-        return max(-limit, min(limit, round(self.target / self.max_rpm * 255))) if self.state == ENABLED else 0
+        return max(-limit, min(limit, round(self.target_rpm() / self.max_rpm * 255))) if self.state == ENABLED else 0
 
     def status_frame(self, now_ms: int) -> bytes:
         age = 0xFFFF if self.last_command_ms is None else min(0xFFFF, now_ms - self.last_command_ms)
@@ -210,7 +247,7 @@ class FakeSlave:
         if command is None or command.joint != self.joint:
             self.rx_bad += 1  # a frame for another joint must never drive this motor
         else:
-            self.on_command(command.estop, command.target_rpm, now_ms)
+            self.on_command(command.estop, command.target_rpm, now_ms, command.position_mode, command.target_counts)
         reply, self.reply = self.reply, self.status_frame(now_ms)  # the next read gets a snapshot taken now
         return reply
 
@@ -218,10 +255,14 @@ class FakeSlave:
 class FakeArm:
     """Runs a FakeMaster and four FakeSlaves against a file descriptor (the master side of a pseudo-terminal)."""
 
-    def __init__(self, fd: int, verbose: bool = False) -> None:
+    def __init__(self, fd: int, verbose: bool = False, real_motors: bool = False) -> None:
         self.fd = fd
         self.master = FakeMaster()
-        self.slaves = [FakeSlave(joint) for joint in range(4)]
+        if real_motors:
+            self.slaves = [FakeSlave(joint, rpm, cpr, deadband_counts=deadband)
+                           for joint, (rpm, cpr, deadband) in enumerate(REAL_MOTORS)]
+        else:
+            self.slaves = [FakeSlave(joint) for joint in range(4)]
         self.decoder = protocol.PacketDecoder()
         self.verbose = verbose
         self.stop_event = threading.Event()
@@ -248,8 +289,8 @@ class FakeArm:
 
     def bus_cycle(self, now_ms: int) -> None:
         for motor, slave in enumerate(self.slaves):
-            estop, target = self.master.slave_command(motor)
-            frame = protocol.slave_command_frame(protocol.SlaveCommand(self.bus_seq, estop, target, motor))
+            estop, target, position_mode, counts = self.master.slave_command(motor)
+            frame = protocol.slave_command_frame(protocol.SlaveCommand(self.bus_seq, estop, target, motor, position_mode, counts))
             reply = slave.exchange(frame, now_ms)
             status = protocol.parse_slave_status_frame(reply) if reply is not None else None
             if status is None:
@@ -271,10 +312,16 @@ class FakeArm:
                 if time.monotonic() < self.booting_until:
                     chunk = b''  # a booting ESP32 drops what arrives on its UART
                 for packet in self.decoder.feed(chunk):
-                    command = protocol.parse_arm_command(packet.payload) if packet.type == protocol.TYPE_ARM_COMMAND else None
-                    if command is not None:
-                        with self.lock:
-                            self.master.on_command(command[0], command[1], self.now_ms())
+                    if packet.type == protocol.TYPE_ARM_COMMAND:
+                        command = protocol.parse_arm_command(packet.payload)
+                        if command is not None:
+                            with self.lock:
+                                self.master.on_command(command[0], command[1], self.now_ms())
+                    elif packet.type == protocol.TYPE_ARM_POSITION_COMMAND:
+                        position = protocol.parse_arm_position_command(packet.payload)
+                        if position is not None:
+                            with self.lock:
+                                self.master.on_command(position[0], position[2], self.now_ms(), True, position[1])
             now = time.monotonic()
             booting = now < self.booting_until
             with self.lock:
@@ -343,9 +390,9 @@ def open_pty() -> tuple[int, str]:
     return master_fd, os.ttyname(slave_fd)
 
 
-def start_in_background() -> tuple[FakeArm, str]:
+def start_in_background(real_motors: bool = False) -> tuple[FakeArm, str]:
     fd, path = open_pty()
-    fake = FakeArm(fd)
+    fake = FakeArm(fd, real_motors=real_motors)
     threading.Thread(target=fake.run, name='fake-arm', daemon=True).start()
     return fake, path
 
@@ -353,6 +400,7 @@ def start_in_background() -> tuple[FakeArm, str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Simulated arm master + four motor slaves on a pseudo-terminal.')
     parser.add_argument('--link', default='/tmp/arm-master', help='symlink to create for the pseudo-terminal')
+    parser.add_argument('--real-motors', action='store_true', help='the goBILDA motors of config.h instead of placeholders')
     args = parser.parse_args(argv)
     fd, path = open_pty()
     link = Path(args.link)
@@ -360,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         link.unlink()
     link.symlink_to(path)
     print(f'fake arm master on {args.link} -> {path} (Ctrl-C to stop)', flush=True)
-    fake = FakeArm(fd, verbose=True)
+    fake = FakeArm(fd, verbose=True, real_motors=args.real_motors)
     try:
         fake.run()
     except KeyboardInterrupt:

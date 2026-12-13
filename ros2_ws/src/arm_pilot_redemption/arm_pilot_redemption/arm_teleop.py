@@ -14,7 +14,7 @@ from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Joy, JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float64MultiArray
 
 from arm_pilot_redemption.geometry_params import declare_geometry, declare_limited_geometry
 from arm_pilot_redemption.kinematics import JOINTS
@@ -49,6 +49,10 @@ class ArmTeleop(Node):
         self.logic = TeleopLogic(config)
         self.joint_cmd = self.create_publisher(JointState, param('joint_cmd_topic', '/arm/joint_cmd').value, LATEST_ONLY)
         self.estop = self.create_publisher(Bool, param('estop_topic', '/arm/estop').value, LATEST_ONLY)
+        # ros2_control manual mode: the same velocities for arm_velocity_controller, in its joint order
+        # (shoulder, elbow, wrist roll, wrist pitch). Empty disables it.
+        velocity_topic = param('velocity_command_topic', '').value
+        self.velocity_cmd = self.create_publisher(Float64MultiArray, velocity_topic, LATEST_ONLY) if velocity_topic else None
         self.create_subscription(Joy, param('joy_topic', '/joy').value, self.on_joy, LATEST_ONLY)
         self.create_timer(1.0 / param('publish_rate_hz', 20.0).value, self.publish_joint_cmd)
         self.create_timer(1.0 / param('estop_rate_hz', 10.0).value, self.publish_estop)
@@ -78,6 +82,12 @@ class ArmTeleop(Node):
         if self.logic.estopped != was_estopped:
             self.publish_estop()
         self.joint_cmd.publish(self.joint_state(velocities))
+        self.publish_velocity_command(velocities)
+
+    def publish_velocity_command(self, velocities: tuple[float, ...]) -> None:
+        if self.velocity_cmd is not None:
+            shoulder, elbow, wrist_pitch, wrist_roll = velocities
+            self.velocity_cmd.publish(Float64MultiArray(data=[float(shoulder), float(elbow), float(wrist_roll), float(wrist_pitch)]))
 
     def publish_estop(self) -> None:
         self.estop.publish(Bool(data=self.logic.estopped))
@@ -89,6 +99,7 @@ class ArmTeleop(Node):
         for _ in range(3):
             self.estop.publish(Bool(data=True))
             self.joint_cmd.publish(self.joint_state((0.0, 0.0, 0.0, 0.0)))
+            self.publish_velocity_command((0.0, 0.0, 0.0, 0.0))
             time.sleep(0.02)
 
 

@@ -1,0 +1,80 @@
+<?xml version="1.0"?>
+<!-- ros2_control description of the real arm (arm_pilot_redemption/ArmSystem), or mock hardware for planning only.
+
+     Joint names come from the URDF (description/urdf/urdf_version_2.urdf). Each joint with a motor says which axis it
+     is ("axis" parameter); joints without one are simulated by the plugin (state follows command). When the final URDF
+     arrives, only the joint names here and in config/arm_controllers.yaml / moveit/ need to change.
+       '2'  shoulder pitch     shoulder motor through a 50:1 worm gearbox
+       '3'  elbow pitch        elbow motor through a 50:1 worm gearbox
+       '4'  wrist roll         bevel gear: (wrist_a - wrist_b) / 2
+       wrist_pitch (gpio)      bevel gear: (wrist_a + wrist_b) / 2. Not in the URDF yet: held in position mode, on the
+                               D-pad in manual mode.
+       '1'  base yaw           no motor yet (simulated)
+       '5', '5.1' gripper      not fitted yet (simulated) -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="arm_joint" params="name axis:=''">
+    <joint name="${name}">
+      <xacro:if value="${axis != ''}">
+        <param name="axis">${axis}</param>
+      </xacro:if>
+      <command_interface name="position"/>
+      <command_interface name="velocity"/>
+      <state_interface name="position">
+        <param name="initial_value">0.0</param>
+      </state_interface>
+      <state_interface name="velocity"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="arm_ros2_control" params="use_mock_hardware serial_port">
+    <ros2_control name="ArmSystem" type="system">
+      <hardware>
+        <xacro:if value="${use_mock_hardware}">
+          <plugin>mock_components/GenericSystem</plugin>
+        </xacro:if>
+        <xacro:unless value="${use_mock_hardware}">
+          <plugin>arm_pilot_redemption/ArmSystem</plugin>
+          <param name="serial_port">${serial_port}</param>
+          <param name="baud_rate">115200</param>
+          <!-- Gearing: gearmotor output revolutions per joint revolution. -->
+          <param name="shoulder_ratio">50.0</param>
+          <param name="elbow_ratio">50.0</param>
+          <param name="wrist_roll_ratio">1.0</param>   <!-- bevel gear tooth ratio: measure and update -->
+          <param name="wrist_pitch_ratio">1.0</param>
+          <!-- +1 / -1: flip a joint if it moves the opposite way to the URDF's positive direction. -->
+          <param name="shoulder_sign">1.0</param>
+          <param name="elbow_sign">1.0</param>
+          <param name="wrist_roll_sign">1.0</param>
+          <param name="wrist_pitch_sign">1.0</param>
+          <!-- goBILDA specs; the slaves report their own (firmware_arm/include/config.h) and those win. -->
+          <param name="shoulder_counts_per_rev">3895.9</param>
+          <param name="elbow_counts_per_rev">2786.2</param>
+          <param name="wrist_a_counts_per_rev">5281.1</param>
+          <param name="wrist_b_counts_per_rev">5281.1</param>
+          <param name="shoulder_max_rpm">130.0</param>
+          <param name="elbow_max_rpm">180.0</param>
+          <param name="wrist_a_max_rpm">60.0</param>
+          <param name="wrist_b_max_rpm">60.0</param>
+          <param name="pwm_limit">0.35</param>   <!-- MUST be <= PWM_LIMIT_PERCENT / 100 in the firmware -->
+          <param name="estop_timeout_s">0.5</param>
+          <param name="require_estop_heartbeat">1</param>
+        </xacro:unless>
+      </hardware>
+      <xacro:arm_joint name="1"/>
+      <xacro:arm_joint name="2" axis="shoulder"/>
+      <xacro:arm_joint name="3" axis="elbow"/>
+      <xacro:arm_joint name="4" axis="wrist_roll"/>
+      <xacro:arm_joint name="5"/>
+      <xacro:arm_joint name="5.1"/>
+      <xacro:unless value="${use_mock_hardware}">
+        <gpio name="wrist_pitch">
+          <param name="axis">wrist_pitch</param>
+          <command_interface name="position"/>
+          <command_interface name="velocity"/>
+          <state_interface name="position"/>
+          <state_interface name="velocity"/>
+        </gpio>
+      </xacro:unless>
+    </ros2_control>
+  </xacro:macro>
+</robot>

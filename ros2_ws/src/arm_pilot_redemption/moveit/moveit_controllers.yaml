@@ -1,0 +1,19 @@
+moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControllerManager
+trajectory_execution:
+  allowed_execution_duration_scaling: 1.5
+  allowed_goal_duration_margin: 3.0
+  allowed_start_tolerance: 0.05
+moveit_simple_controller_manager:
+  controller_names:
+    - arm_controller
+    - hand_controller
+  arm_controller:
+    action_ns: follow_joint_trajectory
+    type: FollowJointTrajectory
+    default: true
+    joints: ['2', '3', '4']
+  hand_controller:
+    action_ns: follow_joint_trajectory
+    type: FollowJointTrajectory
+    default: true
+    joints: ['5', '5.1']

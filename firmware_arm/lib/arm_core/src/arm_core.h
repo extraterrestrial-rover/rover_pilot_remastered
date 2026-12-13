@@ -14,13 +14,15 @@ namespace arm {
 constexpr uint8_t kProtocolVersion = 1;
 constexpr uint8_t kTypeArmStatus = 0x05;   // master -> PC, 20 Hz
 constexpr uint8_t kTypeArmInfo = 0x06;     // master -> PC, 1 Hz
-constexpr uint8_t kTypeArmCommand = 0x83;  // PC -> master, 50 Hz
+constexpr uint8_t kTypeArmCommand = 0x83;  // PC -> master, 50 Hz: speed targets (manual mode)
+constexpr uint8_t kTypeArmPositionCommand = 0x84;  // PC -> master, 50 Hz: position targets + speed feedforward
 constexpr uint8_t kFlagEstop = 0x01;
 constexpr uint8_t kStatusFlagSlavesReady = 0x01;  // ARM_STATUS flags: every slave linked, healthy and enabled
 constexpr size_t kMaxPacket = 96;  // decoded bytes: header + payload + CRC
 constexpr size_t kMaxWire = kMaxPacket + 2;  // COBS overhead + delimiter
 constexpr int kMotors = 4;  // order everywhere: shoulder, elbow, wrist_a, wrist_b
 constexpr size_t kCommandPayload = 9;
+constexpr size_t kPositionCommandPayload = 1 + kMotors * 6;  // flags + per motor int32 counts + int16 0.1 rpm
 constexpr size_t kMotorStatusSize = 13;
 constexpr size_t kStatusPayload = 16 + kMotors * kMotorStatusSize;
 constexpr size_t kMotorInfoSize = 10;
@@ -28,7 +30,9 @@ constexpr size_t kInfoPayload = kMotors * kMotorInfoSize;
 
 constexpr uint8_t kI2cTypeCommand = 0x10;  // master -> slave
 constexpr uint8_t kI2cTypeStatus = 0x11;   // slave -> master
+constexpr uint8_t kI2cTypePositionCommand = 0x12;  // master -> slave, position mode
 constexpr size_t kI2cCommandSize = 8;
+constexpr size_t kI2cPositionCommandSize = 12;
 constexpr size_t kI2cStatusSize = 30;  // must fit the ESP32's 32-byte I2C slave TX FIFO
 // Slave command flags, bits 4-5: the joint the frame is for (0..3). A slave ignores a frame for another joint, so a
 // board flashed with the wrong environment cannot be driven by the address alone.
@@ -37,6 +41,7 @@ constexpr uint8_t kJointIdMask = 0x30;
 
 static_assert(kI2cStatusSize <= 32, "the ESP32 I2C slave TX FIFO is 32 bytes");
 static_assert(kI2cCommandSize <= 32, "the ESP32 I2C slave RX FIFO is 32 bytes");
+static_assert(kI2cPositionCommandSize <= 32, "the ESP32 I2C slave RX FIFO is 32 bytes");
 static_assert(kStatusPayload + 5 <= kMaxPacket, "ARM_STATUS does not fit a serial packet");
 static_assert(kInfoPayload + 5 <= kMaxPacket, "ARM_INFO does not fit a serial packet");
 
@@ -89,8 +94,11 @@ class PacketDecoder {
 
 struct ArmCommand {
   bool estop;
-  int16_t target_decirpm[kMotors];  // gearmotor output targets in 0.1 rpm
+  bool position_mode;               // false: ARM_COMMAND (speed); true: ARM_POSITION_COMMAND
+  int16_t target_decirpm[kMotors];  // speed mode: gearmotor output targets; position mode: speed feedforward (0.1 rpm)
+  int32_t target_counts[kMotors];   // position mode: encoder count targets
 };
+// Accepts ARM_COMMAND and ARM_POSITION_COMMAND.
 bool parse_arm_command(const Packet& packet, ArmCommand& command);
 
 enum class State : uint8_t {
@@ -109,10 +117,12 @@ constexpr uint8_t kLastState = 6;
 struct SlaveCommand {
   uint8_t seq;
   bool estop;
-  int16_t target_decirpm;
+  int16_t target_decirpm;  // speed mode: target; position mode: speed feedforward
   uint8_t joint;  // 0..3: the slave ignores a frame built for another joint (bits 4-5 of the flags byte)
+  bool position_mode;     // false: 8-byte speed frame; true: 12-byte position frame
+  int32_t target_counts;  // position mode: encoder count target
 };
-// Writes kI2cCommandSize bytes.
+// Writes kI2cCommandSize bytes (speed mode) or kI2cPositionCommandSize bytes (position mode); returns the length.
 size_t encode_slave_command(const SlaveCommand& command, uint8_t* out);
 bool parse_slave_command(const uint8_t* in, size_t len, SlaveCommand& command);
 
@@ -140,6 +150,9 @@ struct MasterConfig {
   uint32_t command_timeout_ms;  // the PC silent this long -> NoCommand
   uint32_t slave_timeout_ms;    // no fresh status from a slave this long -> that slave is lost
   uint32_t enable_grace_ms;     // time the slaves get to follow the master into Enabled
+  // Position mode: a command is "neutral" (may enable or switch mode) only if every target is within this many counts
+  // of where that motor is, so enabling or switching modes can never make the arm jump.
+  int32_t position_neutral_counts[kMotors];
 };
 
 // The master's safety state machine. Same rules as the rover's drive firmware (neutral interlock after boot, timeout
@@ -186,7 +199,10 @@ class ArmMaster {
 
   MasterConfig config_;
   State state_ = State::Boot;
+  bool neutral(const ArmCommand& command) const;
   int16_t target_decirpm_[kMotors] = {0, 0, 0, 0};
+  bool position_mode_ = false;
+  int32_t target_counts_[kMotors] = {0, 0, 0, 0};
   bool have_command_ = false;
   uint32_t last_command_ms_ = 0;
   uint32_t enabled_since_ms_ = 0;
@@ -218,6 +234,10 @@ struct JointConfig {
   float reverse_rpm_fraction;   // ... while the motor turns the other way faster than this fraction of max_rpm ...
   uint32_t reverse_ms;          // ... for longer than this (0 disables the check)
   float max_pwm_fraction;       // hard cap on |PWM| as a fraction of full (0..1]: the output never exceeds it
+  // Position mode (needs the encoder): speed setpoint = feedforward + position_kp * error in output revolutions.
+  float position_kp;               // rpm per output revolution of position error
+  int32_t position_deadband_counts;  // error at or under this (with no feedforward) = at target, motor off
+  int32_t position_neutral_counts;   // a position command within this of the motor may enable / switch modes
 };
 
 // One joint motor: the same neutral interlock, timeout and e-stop latch as the master, a setpoint ramp, speed from
@@ -227,6 +247,9 @@ class JointController {
   explicit JointController(const JointConfig& config) : config_(config) {}
 
   void on_command(bool estop, int16_t target_decirpm, uint32_t now_ms);
+  // Position mode: hold / follow `target_counts`, with `ff_decirpm` speed feedforward. Rejected without an encoder.
+  void on_position_command(bool estop, int32_t target_counts, int16_t ff_decirpm, uint32_t now_ms);
+  bool position_mode() const { return position_mode_; }
   // Call every control period with the current encoder count.
   void update(uint32_t now_ms, int32_t encoder_count);
 
@@ -242,6 +265,8 @@ class JointController {
   static constexpr int kWindow = 5;  // encoder samples in the speed estimate (40 ms at a 10 ms control period)
 
   void stop(State reason);
+  void accept(bool estop, bool position_mode, bool neutral, uint32_t now_ms);
+  float target_rpm() const;
   void measure(uint32_t now_ms, int32_t count);
   void check_faults(uint32_t now_ms);
 
@@ -249,6 +274,8 @@ class JointController {
   State state_ = State::Boot;
   uint8_t faults_ = 0;
   int16_t target_decirpm_ = 0;
+  bool position_mode_ = false;
+  int32_t target_counts_ = 0;
   float setpoint_rpm_ = 0;
   float integral_ = 0;
   int16_t pwm_ = 0;

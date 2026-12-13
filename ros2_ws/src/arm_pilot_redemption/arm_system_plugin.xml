@@ -1,0 +1,6 @@
+<library path="arm_system">
+  <class name="arm_pilot_redemption/ArmSystem" type="arm_pilot_redemption::ArmSystem"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>The arm: master ESP32 on USB serial, four goBILDA motor slaves on I2C, position loops on the slaves.</description>
+  </class>
+</library>

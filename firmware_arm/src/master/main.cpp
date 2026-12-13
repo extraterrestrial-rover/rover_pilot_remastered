@@ -19,7 +19,9 @@
 
 namespace {
 
-const arm::MasterConfig kMasterConfig = {COMMAND_TIMEOUT_MS, SLAVE_TIMEOUT_MS, ENABLE_GRACE_MS};
+const arm::MasterConfig kMasterConfig = {COMMAND_TIMEOUT_MS, SLAVE_TIMEOUT_MS, ENABLE_GRACE_MS,
+    {4 * kJoints[0].position_deadband_counts, 4 * kJoints[1].position_deadband_counts,
+     4 * kJoints[2].position_deadband_counts, 4 * kJoints[3].position_deadband_counts}};
 
 arm::ArmMaster master(kMasterConfig);
 arm::PacketDecoder decoder;
@@ -45,10 +47,10 @@ void read_serial(uint32_t now_ms) {
 }
 
 bool write_command(uint8_t address, const arm::SlaveCommand& command) {
-  uint8_t frame[arm::kI2cCommandSize];
-  arm::encode_slave_command(command, frame);
+  uint8_t frame[arm::kI2cPositionCommandSize];  // the longer of the two command frames
+  const size_t length = arm::encode_slave_command(command, frame);
   Wire.beginTransmission(address);
-  Wire.write(frame, sizeof(frame));
+  Wire.write(frame, length);
   return Wire.endTransmission(true) == 0;
 }
 
@@ -74,7 +76,7 @@ void exchange(int motor, const arm::SlaveCommand& command, uint32_t now_ms) {
   master.on_slave_error(motor);
   // The slave may have taken the command even though its answer was lost, so try to stop it before its own 100 ms
   // command timeout does. Best effort: the busy check at the start of the next cycle shows if the bus is still down.
-  const arm::SlaveCommand stop = {command.seq, true, 0, command.joint};
+  const arm::SlaveCommand stop = {command.seq, true, 0, command.joint, false, 0};
   write_command(address, stop);
 }
 

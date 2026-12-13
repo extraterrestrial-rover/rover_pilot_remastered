@@ -24,8 +24,10 @@ PROTOCOL_VERSION = 1
 TYPE_ARM_STATUS = 0x05
 TYPE_ARM_INFO = 0x06
 TYPE_ARM_COMMAND = 0x83
+TYPE_ARM_POSITION_COMMAND = 0x84
 I2C_TYPE_COMMAND = 0x10
 I2C_TYPE_STATUS = 0x11
+I2C_TYPE_POSITION_COMMAND = 0x12
 FLAG_ESTOP = 0x01
 FLAG_JOINT_SHIFT, FLAG_JOINT_MASK = 4, 0x30  # slave command flags: the joint this frame is for (0..3)
 STATUS_FLAG_SLAVES_READY = 0x01
@@ -49,10 +51,13 @@ _STATUS_HEAD = struct.Struct('<BBHHHIB3B')
 _MOTOR_STATUS = struct.Struct('<BBBhhiH')
 _MOTOR_INFO = struct.Struct('<HI3BB')
 _I2C_COMMAND = struct.Struct('<BBBBh')
+_I2C_POSITION_COMMAND = struct.Struct('<BBBBih')
+_POSITION_COMMAND = struct.Struct('<B' + 'ih' * 4)
 _I2C_STATUS = struct.Struct('<BBBBBBhhiHHHI3BB')
 STATUS_PAYLOAD = _STATUS_HEAD.size + 4 * _MOTOR_STATUS.size
 INFO_PAYLOAD = 4 * _MOTOR_INFO.size
 I2C_COMMAND_SIZE = _I2C_COMMAND.size + 2
+I2C_POSITION_COMMAND_SIZE = _I2C_POSITION_COMMAND.size + 2
 I2C_STATUS_SIZE = _I2C_STATUS.size + 2
 
 
@@ -178,6 +183,32 @@ def arm_command_payload(estop: bool, targets_rpm: list[float] | tuple[float, ...
     return _COMMAND.pack(FLAG_ESTOP if estop else 0, *(_decirpm(rpm) for rpm in targets_rpm))
 
 
+def _counts(value: float) -> int:
+    return max(-2**31, min(2**31 - 1, round(value))) if math.isfinite(value) else 0
+
+
+def arm_position_command_payload(estop: bool, targets_counts: list[float] | tuple[float, ...],
+                                 feedforward_rpm: list[float] | tuple[float, ...] = (0.0, 0.0, 0.0, 0.0)) -> bytes:
+    """Payload of ARM_POSITION_COMMAND: per motor (shoulder, elbow, wrist_a, wrist_b) an encoder count target and a speed
+    feedforward in rpm. The slaves close the loop on their encoders."""
+    if len(targets_counts) != 4 or len(feedforward_rpm) != 4:
+        raise ValueError('need four motor targets and four feedforwards')
+    values = []
+    for counts, rpm in zip(targets_counts, feedforward_rpm):
+        values += [_counts(counts), _decirpm(rpm)]
+    return _POSITION_COMMAND.pack(FLAG_ESTOP if estop else 0, *values)
+
+
+def parse_arm_position_command(payload: bytes) -> tuple[bool, tuple[int, ...], tuple[float, ...]] | None:
+    """(estop, target counts, feedforward rpm), or None if malformed."""
+    if len(payload) != _POSITION_COMMAND.size:
+        return None
+    flags, *values = _POSITION_COMMAND.unpack(payload)
+    if flags & ~FLAG_ESTOP:
+        return None
+    return bool(flags & FLAG_ESTOP), tuple(values[0::2]), tuple(v / 10 for v in values[1::2])
+
+
 def parse_arm_command(payload: bytes) -> tuple[bool, tuple[float, ...]] | None:
     """(estop, targets rpm), or None if the length is wrong or a reserved flag bit is set (as the firmware does)."""
     if len(payload) != _COMMAND.size:
@@ -286,6 +317,8 @@ class SlaveCommand:
     estop: bool
     target_rpm: float
     joint: int = 0  # 0..3: a slave ignores a frame built for another joint
+    position_mode: bool = False
+    target_counts: int = 0  # position mode: encoder count target (target_rpm is then the speed feedforward)
 
 
 @dataclass(frozen=True)
@@ -315,11 +348,19 @@ def _crc_ok(frame: bytes) -> bool:
 
 def slave_command_frame(command: SlaveCommand) -> bytes:
     flags = (FLAG_ESTOP if command.estop else 0) | ((command.joint << FLAG_JOINT_SHIFT) & FLAG_JOINT_MASK)
+    if command.position_mode:
+        return _with_crc(_I2C_POSITION_COMMAND.pack(PROTOCOL_VERSION, I2C_TYPE_POSITION_COMMAND, command.seq & 0xFF, flags,
+                                                    _counts(command.target_counts), _decirpm(command.target_rpm)))
     return _with_crc(_I2C_COMMAND.pack(PROTOCOL_VERSION, I2C_TYPE_COMMAND, command.seq & 0xFF, flags,
                                        _decirpm(command.target_rpm)))
 
 
 def parse_slave_command_frame(frame: bytes) -> SlaveCommand | None:
+    if len(frame) == I2C_POSITION_COMMAND_SIZE and _crc_ok(frame):
+        version, kind, seq, flags, counts, ff = _I2C_POSITION_COMMAND.unpack_from(frame)
+        if version != PROTOCOL_VERSION or kind != I2C_TYPE_POSITION_COMMAND or flags & ~(FLAG_ESTOP | FLAG_JOINT_MASK):
+            return None
+        return SlaveCommand(seq, bool(flags & FLAG_ESTOP), ff / 10, (flags & FLAG_JOINT_MASK) >> FLAG_JOINT_SHIFT, True, counts)
     if len(frame) != I2C_COMMAND_SIZE or not _crc_ok(frame):
         return None
     version, kind, seq, flags, target = _I2C_COMMAND.unpack_from(frame)

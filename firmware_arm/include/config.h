@@ -6,20 +6,23 @@
 #include <stdint.h>
 
 #define FIRMWARE_VERSION_MAJOR 1
-#define FIRMWARE_VERSION_MINOR 3
-#define FIRMWARE_VERSION_PATCH 1
+#define FIRMWARE_VERSION_MINOR 4
+#define FIRMWARE_VERSION_PATCH 0
 
 // ------------------------------------------------------------------------------------------- control mode
-// Current plan: open loop with the encoders read and reported only. The PWM never depends on the encoder.
+// Closed loop on every slave: in position mode (MoveIt / ros2_control) a position loop turns the count error into a
+// speed setpoint, and the PI speed loop below follows it from the encoder. Manual (joystick) mode sends speeds only.
 // SPEED_CONTROL 0 = open loop (as on the rover): PWM = command / max_rpm * 255, no PID. 1 = PI speed control on the
 // encoder (needs ENCODERS_WIRED 1). The setpoint ramp and every safety rule apply in both modes.
-#define SPEED_CONTROL 0
+#define SPEED_CONTROL 1
 // ENCODERS_WIRED 1 = encoder A/B connected: speed and count are measured and sent to the PC (/diagnostics,
 // /arm/joint_states, the slave's USB printout). 0 = not connected: nothing reported.
 #define ENCODERS_WIRED 1
-// ENCODER_FAULT_CHECKS 1 = a slave stops its motor and latches FAULT on a stall or on turning against its PWM
-// (STALL_* / REVERSE_* below). 0 = off: the encoder value is only reported, never acted on.
-#define ENCODER_FAULT_CHECKS 0
+// ENCODER_FAULT_CHECKS 1 = a slave stops its motor and latches FAULT when it turns against its PWM (REVERSE_* below):
+// with closed-loop control a reversed encoder or motor would otherwise run away at the PWM limit. 0 = off.
+#define ENCODER_FAULT_CHECKS 1
+// STALL_CHECK 1 = also latch FAULT on a stall (STALL_* below). Off until it has been tuned on the real arm.
+#define STALL_CHECK 0
 #if SPEED_CONTROL && !ENCODERS_WIRED
 #error "SPEED_CONTROL needs ENCODERS_WIRED"
 #endif
@@ -55,8 +58,8 @@
 // Hard cap on every motor's PWM, in percent of full (255). The slave clamps its output to it whatever it is sent, so
 // 35 % = PWM 89. The ROS side maps full stick to the same limit (pwm_limit in config/arm.yaml).
 #define PWM_LIMIT_PERCENT 35
-#if PWM_LIMIT_PERCENT <= 0 || PWM_LIMIT_PERCENT > 100
-#error "PWM_LIMIT_PERCENT must be 1..100"
+#if PWM_LIMIT_PERCENT <= 0 || PWM_LIMIT_PERCENT > 50
+#error "PWM_LIMIT_PERCENT must be 1..50: the 12 V wrist motors are driven from 24 V"
 #endif
 
 // ------------------------------------------------------------------------------------------- board wiring
@@ -97,17 +100,26 @@ struct JointHardware {
   float counts_per_rev;   // encoder counts per gearmotor output revolution (PLACEHOLDER)
   bool encoder_fitted;    // false = no stall / direction checks, speed and position not reported
   bool closed_loop;       // PI speed control on top of the open-loop feed-forward
+  // Position mode: an error at or under this many counts counts as "at target" (motor off). Also sets how close a
+  // position command must be to where the motor is before it may enable or switch modes (4x this).
+  int32_t position_deadband_counts;
 };
 
-// PLACEHOLDER motors: goBILDA 5203 Yellow Jacket 50.9:1 (117 rpm at 12 V, 1425.1 counts per output revolution).
-// The last two fields follow the control-mode switches above; set them per joint to mix modes.
+// Motors (goBILDA specs; encoder counts per gearmotor output revolution, x4 quadrature):
+//   shoulder 5303-2402-0139 Saturn 139:1, 130 rpm @ 24 V, 3895.9 counts. Joint: 50:1 worm gearbox after it.
+//   elbow    5303-2402-0100 Saturn 99.5:1, 180 rpm @ 24 V, 2786.2 counts. Joint: 50:1 worm gearbox after it.
+//   wrist_a, wrist_b 5203-2402-0188 Yellow Jacket 188:1, 30 rpm @ 12 V, 5281.1 counts; direct on the bevel gears.
+// All drivers get 24 V, so the 12 V wrist motors run at twice their rated voltage: max_rpm ~60 rpm at PWM 255, and
+// PWM_LIMIT_PERCENT must stay at or below 50 (12 V average) for them. Check the counts by turning one marked revolution.
+// Deadbands: about 0.25 deg at the shoulder / elbow joint, about 0.5 deg at a wrist motor.
+// encoder_fitted / closed_loop follow the control-mode switches above; set them per joint to mix modes.
 // Current wiring on every slave: the driver on MD_0 (GPIO 33 / 25), the encoder on ENCODER_1 (GPIO 18 / 5).
 // MD_1 stays unused: its DIR is GPIO 12, a strapping pin that a connected driver can pull high at power-up.
 static constexpr JointHardware kJoints[4] = {
-    {"shoulder", 0x10, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
-    {"elbow", 0x11, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
-    {"wrist_a", 0x12, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
-    {"wrist_b", 0x13, 0, 1, 1, false, 117.0f, 1425.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0},
+    {"shoulder", 0x10, 0, 1, 1, false, 130.0f, 3895.9f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0, 135},
+    {"elbow", 0x11, 0, 1, 1, false, 180.0f, 2786.2f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0, 97},
+    {"wrist_a", 0x12, 0, 1, 1, false, 60.0f, 5281.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0, 7},
+    {"wrist_b", 0x13, 0, 1, 1, false, 60.0f, 5281.1f, ENCODERS_WIRED != 0, SPEED_CONTROL != 0, 7},
 };
 
 // ------------------------------------------------------------------------------------------- slave control tuning
@@ -115,13 +127,17 @@ static constexpr JointHardware kJoints[4] = {
 #define SPEED_KP 0.5f            // PWM fraction per unit of speed error / max_rpm
 #define SPEED_KI 2.0f            // the same, per second
 #define SPEED_INTEGRAL_LIMIT 0.3f  // at most 30 % PWM from the integral term
+// Position loop (position mode): speed setpoint = feedforward + POSITION_KP * error in gearmotor output revolutions.
+// 60 rpm per revolution of error: a shoulder error of 1 joint degree asks for ~8 motor rpm, then tapers off.
+#define POSITION_KP 60.0f
 // Stall: PWM >= 30 % but under 5 % of max_rpm for 1 s -> Fault (hard stop reached, jammed auger, dead encoder).
 // Keep STALL_PWM_FRACTION below PWM_LIMIT_PERCENT / 100, or the check can never trigger.
 #define STALL_PWM_FRACTION 0.3f
 #define STALL_RPM_FRACTION 0.05f
 #define STALL_MS 1000
-// Wrong direction: PWM >= 30 % but turning the other way faster than 20 % of max_rpm for 300 ms -> Fault
-// (encoder_reversed or forward_level wrong; with speed control that would otherwise run away at full PWM).
-#define REVERSE_PWM_FRACTION 0.3f
-#define REVERSE_RPM_FRACTION 0.2f
+// Wrong direction: PWM >= 15 % but turning the other way faster than 10 % of max_rpm for 300 ms -> Fault
+// (encoder_reversed or forward_level wrong; with speed control that would otherwise run away at the PWM limit).
+// Keep REVERSE_PWM_FRACTION below PWM_LIMIT_PERCENT / 100, or the check can never trigger.
+#define REVERSE_PWM_FRACTION 0.15f
+#define REVERSE_RPM_FRACTION 0.1f
 #define REVERSE_MS 300

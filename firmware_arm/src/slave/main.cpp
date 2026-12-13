@@ -45,11 +45,14 @@ const arm::JointConfig kConfig = {
     SPEED_INTEGRAL_LIMIT,
     STALL_PWM_FRACTION,
     STALL_RPM_FRACTION,
-    ENCODER_FAULT_CHECKS ? STALL_MS : 0u,  // 0 disables the check
+    (ENCODER_FAULT_CHECKS && STALL_CHECK) ? STALL_MS : 0u,  // 0 disables the check
     REVERSE_PWM_FRACTION,
     REVERSE_RPM_FRACTION,
     ENCODER_FAULT_CHECKS ? REVERSE_MS : 0u,
     PWM_LIMIT_PERCENT / 100.0f,
+    POSITION_KP,
+    kJoint.position_deadband_counts,
+    4 * kJoint.position_deadband_counts,
 };
 const char* const kStateNames[] = {"BOOT", "NO_COMMAND", "ESTOP", "WAIT_NEUTRAL", "ENABLED", "FAULT", "WAIT_SLAVES"};
 
@@ -86,13 +89,14 @@ int32_t read_encoder() {
 
 // The I2C callbacks run in the Wire library's task, not in loop(): frames cross over under this lock.
 portMUX_TYPE frame_lock = portMUX_INITIALIZER_UNLOCKED;
-uint8_t pending_frame[arm::kI2cCommandSize];
+uint8_t pending_frame[arm::kI2cPositionCommandSize];  // the longer of the two command frames
+size_t pending_length = 0;
 bool frame_pending = false;
 uint16_t wrong_length = 0;
 uint8_t status_frame[arm::kI2cStatusSize];
 
 void on_receive(int) {
-  uint8_t frame[arm::kI2cCommandSize];
+  uint8_t frame[arm::kI2cPositionCommandSize];
   size_t length = 0;
   while (Wire.available() > 0) {
     const int byte = Wire.read();
@@ -101,8 +105,9 @@ void on_receive(int) {
   }
   if (length == 0) return;  // address probe
   portENTER_CRITICAL(&frame_lock);
-  if (length == sizeof(frame)) {
-    memcpy(pending_frame, frame, sizeof(frame));
+  if (length == arm::kI2cCommandSize || length == arm::kI2cPositionCommandSize) {
+    memcpy(pending_frame, frame, length);
+    pending_length = length;
     frame_pending = true;
   } else if (wrong_length < 0xFFFF) {
     wrong_length++;
@@ -218,18 +223,26 @@ void setup() {
 void loop() {
   const uint32_t now_ms = millis();  // one timestamp per pass
 
-  uint8_t frame[arm::kI2cCommandSize];
+  uint8_t frame[arm::kI2cPositionCommandSize];
+  size_t length = 0;
   portENTER_CRITICAL(&frame_lock);
   const bool pending = frame_pending;
-  if (pending) memcpy(frame, pending_frame, sizeof(frame));
+  if (pending) {
+    length = pending_length;
+    memcpy(frame, pending_frame, length);
+  }
   frame_pending = false;
   portEXIT_CRITICAL(&frame_lock);
   if (pending) {
     arm::SlaveCommand command;
     // A frame built for another joint is a mis-flashed or mis-addressed board: ignore it completely. The master sees
     // the reported joint mismatch and stops the arm; this slave also stops on its own 100 ms command timeout.
-    if (arm::parse_slave_command(frame, sizeof(frame), command) && command.joint == SLAVE_JOINT) {
-      controller.on_command(command.estop, command.target_decirpm, now_ms);
+    if (arm::parse_slave_command(frame, length, command) && command.joint == SLAVE_JOINT) {
+      if (command.position_mode) {
+        controller.on_position_command(command.estop, command.target_counts, command.target_decirpm, now_ms);
+      } else {
+        controller.on_command(command.estop, command.target_decirpm, now_ms);
+      }
       if (!controller.motor_enabled()) drive_motor(0);  // stops take effect immediately
     } else if (rx_bad < 0xFFFF) {
       rx_bad++;

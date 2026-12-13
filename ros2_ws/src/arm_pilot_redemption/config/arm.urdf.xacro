@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<!-- Robot description = the URDF (unchanged geometry) + the ros2_control block for the real arm or mock hardware.
+       xacro arm.urdf.xacro use_mock_hardware:=false serial_port:=/dev/ttyUSB0 -->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="urdf_version_2">
+  <xacro:arg name="use_mock_hardware" default="false"/>
+  <xacro:arg name="serial_port" default="/dev/arm-master"/>
+  <xacro:include filename="$(find arm_pilot_redemption)/description/urdf/urdf_version_2.urdf"/>
+  <xacro:include filename="$(find arm_pilot_redemption)/config/arm.ros2_control.xacro"/>
+  <xacro:arm_ros2_control use_mock_hardware="$(arg use_mock_hardware)" serial_port="$(arg serial_port)"/>
+</robot>

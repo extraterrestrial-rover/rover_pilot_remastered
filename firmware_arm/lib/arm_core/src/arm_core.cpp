@@ -147,10 +147,23 @@ bool PacketDecoder::feed(uint8_t byte, Packet& packet) {
 }
 
 bool parse_arm_command(const Packet& packet, ArmCommand& command) {
-  if (packet.type != kTypeArmCommand || packet.length != kCommandPayload) return false;
+  const bool position = packet.type == kTypeArmPositionCommand;
+  if (!(packet.type == kTypeArmCommand && packet.length == kCommandPayload) &&
+      !(position && packet.length == kPositionCommandPayload)) {
+    return false;
+  }
   if (packet.payload[0] & ~kFlagEstop) return false;  // reserved flag bits must be zero
   command.estop = (packet.payload[0] & kFlagEstop) != 0;
-  for (int motor = 0; motor < kMotors; motor++) command.target_decirpm[motor] = get_i16(packet.payload + 1 + 2 * motor);
+  command.position_mode = position;
+  for (int motor = 0; motor < kMotors; motor++) {
+    if (position) {
+      command.target_counts[motor] = get_i32(packet.payload + 1 + 6 * motor);
+      command.target_decirpm[motor] = get_i16(packet.payload + 5 + 6 * motor);
+    } else {
+      command.target_counts[motor] = 0;
+      command.target_decirpm[motor] = get_i16(packet.payload + 1 + 2 * motor);
+    }
+  }
   return true;
 }
 
@@ -158,22 +171,35 @@ bool parse_arm_command(const Packet& packet, ArmCommand& command) {
 
 size_t encode_slave_command(const SlaveCommand& command, uint8_t* out) {
   out[0] = kProtocolVersion;
-  out[1] = kI2cTypeCommand;
+  out[1] = command.position_mode ? kI2cTypePositionCommand : kI2cTypeCommand;
   out[2] = command.seq;
   out[3] = static_cast<uint8_t>((command.estop ? kFlagEstop : 0) |
                                 ((command.joint << kJointIdShift) & kJointIdMask));
+  if (command.position_mode) {
+    put_u32(out + 4, static_cast<uint32_t>(command.target_counts));
+    put_u16(out + 8, static_cast<uint16_t>(command.target_decirpm));
+    put_u16(out + 10, crc16(out, 10));
+    return kI2cPositionCommandSize;
+  }
   put_u16(out + 4, static_cast<uint16_t>(command.target_decirpm));
   put_u16(out + 6, crc16(out, 6));
   return kI2cCommandSize;
 }
 
 bool parse_slave_command(const uint8_t* in, size_t len, SlaveCommand& command) {
-  if (len != kI2cCommandSize || crc16(in, 6) != get_u16(in + 6)) return false;
-  if (in[0] != kProtocolVersion || in[1] != kI2cTypeCommand || (in[3] & ~(kFlagEstop | kJointIdMask))) return false;
+  const bool position = len == kI2cPositionCommandSize;
+  if (len != kI2cCommandSize && !position) return false;
+  if (crc16(in, len - 2) != get_u16(in + len - 2)) return false;
+  if (in[0] != kProtocolVersion || in[1] != (position ? kI2cTypePositionCommand : kI2cTypeCommand) ||
+      (in[3] & ~(kFlagEstop | kJointIdMask))) {
+    return false;
+  }
   command.seq = in[2];
   command.estop = (in[3] & kFlagEstop) != 0;
-  command.target_decirpm = get_i16(in + 4);
   command.joint = static_cast<uint8_t>((in[3] & kJointIdMask) >> kJointIdShift);
+  command.position_mode = position;
+  command.target_counts = position ? get_i32(in + 4) : 0;
+  command.target_decirpm = get_i16(in + (position ? 8 : 4));
   return true;
 }
 
@@ -297,12 +323,15 @@ void ArmMaster::on_command(const ArmCommand& command, uint32_t now_ms) {
     return;
   }
   if (state_ == State::Fault) return;  // latched until an e-stop
-  bool neutral = true;
-  for (int motor = 0; motor < kMotors; motor++) neutral = neutral && command.target_decirpm[motor] == 0;
+  if (state_ == State::Enabled && command.position_mode != position_mode_ && !neutral(command)) {
+    // A mode switch is a restart: it must start from where the arm is (position) or from rest (speed).
+    stop(State::WaitNeutral);
+    return;
+  }
   if (state_ != State::Enabled) {
     // After power-up, a timeout or an e-stop, motion resumes only after a neutral command, and only with all four
     // slaves healthy. Until they are, the master waits (the link faults in ARM_STATUS say which slave is missing).
-    if (!neutral) {
+    if (!neutral(command)) {
       stop(State::WaitNeutral);
       return;
     }
@@ -320,7 +349,26 @@ void ArmMaster::on_command(const ArmCommand& command, uint32_t now_ms) {
     state_ = State::Enabled;
     enabled_since_ms_ = now_ms;
   }
-  for (int motor = 0; motor < kMotors; motor++) target_decirpm_[motor] = command.target_decirpm[motor];
+  position_mode_ = command.position_mode;
+  for (int motor = 0; motor < kMotors; motor++) {
+    target_decirpm_[motor] = command.target_decirpm[motor];
+    target_counts_[motor] = command.target_counts[motor];
+  }
+}
+
+bool ArmMaster::neutral(const ArmCommand& command) const {
+  for (int motor = 0; motor < kMotors; motor++) {
+    if (!command.position_mode) {
+      if (command.target_decirpm[motor] != 0) return false;
+      continue;
+    }
+    // Position mode: at rest (no feedforward) and aimed where the motor already is.
+    if (command.target_decirpm[motor] != 0 || !have_status_[motor]) return false;
+    const int32_t error = static_cast<int32_t>(static_cast<uint32_t>(command.target_counts[motor]) -
+                                               static_cast<uint32_t>(status_[motor].position));
+    if (error > config_.position_neutral_counts[motor] || error < -config_.position_neutral_counts[motor]) return false;
+  }
+  return true;
 }
 
 void ArmMaster::on_slave_status(int motor, const SlaveStatus& status, uint32_t now_ms) {
@@ -356,11 +404,20 @@ void ArmMaster::update(uint32_t now_ms) {
 SlaveCommand ArmMaster::slave_command(int motor) const {
   // The joint is always stamped, even in a stop frame: a board flashed for another joint rejects the frame and stays
   // in its own timeout, rather than acting on a command addressed to the motor at its address.
-  SlaveCommand command = {0, true, 0, static_cast<uint8_t>(motor)};
+  SlaveCommand command = {0, true, 0, static_cast<uint8_t>(motor), false, 0};
   if (state_ == State::Enabled) {
     command.estop = false;
-    // Hold every motor until all four slaves follow, so the bevel-gear pair always starts together.
-    command.target_decirpm = slaves_ready() ? target_decirpm_[motor] : 0;
+    const bool ready = slaves_ready();
+    if (position_mode_) {
+      // Until all four follow, each motor holds where it is (its own last reported count), so the bevel-gear pair
+      // always starts together and nothing moves on a partial bus.
+      command.position_mode = true;
+      command.target_counts = ready ? target_counts_[motor] : status_[motor].position;
+      command.target_decirpm = ready ? target_decirpm_[motor] : 0;
+    } else {
+      // Hold every motor until all four slaves follow, so the bevel-gear pair always starts together.
+      command.target_decirpm = ready ? target_decirpm_[motor] : 0;
+    }
   }
   return command;
 }
@@ -380,7 +437,7 @@ void JointController::stop(State reason) {
   stalling_ = reversing_ = false;
 }
 
-void JointController::on_command(bool estop, int16_t target_decirpm, uint32_t now_ms) {
+void JointController::accept(bool estop, bool position_mode, bool neutral, uint32_t now_ms) {
   have_command_ = true;
   last_command_ms_ = now_ms;
   if (estop) {
@@ -389,14 +446,53 @@ void JointController::on_command(bool estop, int16_t target_decirpm, uint32_t no
     return;
   }
   if (state_ == State::Fault) return;  // latched until an e-stop
+  if (state_ == State::Enabled && position_mode != position_mode_ && !neutral) {
+    stop(State::WaitNeutral);  // a mode switch must start from rest / from where the motor is
+    return;
+  }
   if (state_ != State::Enabled) {
-    if (target_decirpm != 0) {
+    if (!neutral) {
       stop(State::WaitNeutral);
       return;
     }
     state_ = State::Enabled;
   }
-  target_decirpm_ = target_decirpm;
+  if (position_mode != position_mode_) {
+    setpoint_rpm_ = 0;
+    integral_ = 0;
+  }
+  position_mode_ = position_mode;
+}
+
+void JointController::on_command(bool estop, int16_t target_decirpm, uint32_t now_ms) {
+  accept(estop, false, target_decirpm == 0, now_ms);
+  if (state_ == State::Enabled && !position_mode_) target_decirpm_ = target_decirpm;
+}
+
+void JointController::on_position_command(bool estop, int32_t target_counts, int16_t ff_decirpm, uint32_t now_ms) {
+  if (!estop && !config_.encoder_fitted) {
+    // Without an encoder there is no position: refuse to move, but keep the link alive (it is a command).
+    accept(false, false, true, now_ms);
+    target_decirpm_ = 0;
+    return;
+  }
+  const int32_t error = static_cast<int32_t>(static_cast<uint32_t>(target_counts) - static_cast<uint32_t>(position_));
+  const bool neutral = ff_decirpm == 0 && error <= config_.position_neutral_counts && error >= -config_.position_neutral_counts;
+  accept(estop, true, neutral, now_ms);
+  if (state_ == State::Enabled && position_mode_) {
+    target_counts_ = target_counts;
+    target_decirpm_ = ff_decirpm;
+  }
+}
+
+float JointController::target_rpm() const {
+  if (!position_mode_) return target_decirpm_ / 10.0f;
+  const int32_t error = static_cast<int32_t>(static_cast<uint32_t>(target_counts_) - static_cast<uint32_t>(position_));
+  const float ff = target_decirpm_ / 10.0f;
+  if (ff == 0.0f && error <= config_.position_deadband_counts && error >= -config_.position_deadband_counts) return 0.0f;
+  const float limit = config_.max_rpm * ((config_.max_pwm_fraction > 0.0f && config_.max_pwm_fraction < 1.0f)
+                                             ? config_.max_pwm_fraction : 1.0f);
+  return clampf(ff + config_.position_kp * static_cast<float>(error) / config_.counts_per_rev, limit);
 }
 
 void JointController::measure(uint32_t now_ms, int32_t count) {
@@ -457,7 +553,7 @@ void JointController::update(uint32_t now_ms, int32_t encoder_count) {
   }
   if (state_ != State::Enabled || config_.max_rpm <= 0) return;
 
-  const float target = target_decirpm_ / 10.0f;
+  const float target = target_rpm();
   const float max_step = config_.slew_rpm_per_s > 0 ? config_.slew_rpm_per_s * dt_ms / 1000.0f : 1e9f;
   if (target > setpoint_rpm_) setpoint_rpm_ = (target - setpoint_rpm_ > max_step) ? setpoint_rpm_ + max_step : target;
   else if (target < setpoint_rpm_) setpoint_rpm_ = (setpoint_rpm_ - target > max_step) ? setpoint_rpm_ - max_step : target;
