@@ -20,11 +20,20 @@
 
 // The W5500 module on SPI. The ESP32's usual SPI pins are not used, so the bus is routed to free GPIOs; at this clock
 // that works through the GPIO matrix.
+// SCLK, MOSI, MISO and INT differ between the boards as they are wired: the left board uses the ESP32's native VSPI
+// pins (18/23/19) and has no INT wire; the right one uses free GPIOs through the GPIO matrix.
+#if DRIVE_SIDE == DRIVE_SIDE_LEFT
+#define W5500_SCLK_PIN 18
+#define W5500_MOSI_PIN 23
+#define W5500_MISO_PIN 19
+#define W5500_INT_PIN -1   // not wired: the driver polls the W5500 every 10 ms
+#else
 #define W5500_SCLK_PIN 16
 #define W5500_MOSI_PIN 17
 #define W5500_MISO_PIN 34  // input-only GPIO: fine for an input
-#define W5500_CS_PIN 5     // a strapping pin, but its boot level (high) is a chip select's idle level
 #define W5500_INT_PIN 35   // input-only GPIO; -1 if INT is not wired (the driver then polls the W5500 every 10 ms)
+#endif
+#define W5500_CS_PIN 5     // a strapping pin, but its boot level (high) is a chip select's idle level
 #define W5500_RST_PIN 4
 #define W5500_SPI_MHZ 8   // through the GPIO matrix and jumper wires; 50 small packets a second need no more
 
@@ -83,7 +92,7 @@ struct MotorPins {
 // flip its forward_level here for that side and reflash that board.
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
 static const MotorPins kFrontMotor = {25, 26, 1};
-static const MotorPins kRearMotor = {22, 23, 1};
+static const MotorPins kRearMotor = {22, 27, 1};  // PWM on 27: GPIO 23 is this board's W5500 MOSI
 #else
 static const MotorPins kFrontMotor = {25, 26, 1};
 static const MotorPins kRearMotor = {22, 23, 1};

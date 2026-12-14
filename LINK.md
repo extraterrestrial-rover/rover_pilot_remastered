@@ -52,24 +52,24 @@ To use other addresses, change `config.h`, reflash both boards, and launch with 
 
 ## Wiring
 
-Each ESP32 has a generic W5500 board (RJ45 jack with magnetics, a 2×5 or 2×6 header) and two motor drivers. Both
-boards are wired the same way; only the firmware build (`-e left` / `-e right`) differs.
+Each ESP32 has a generic W5500 board (RJ45 jack with magnetics, a 2×5 or 2×6 header) and two motor drivers. The two
+boards' W5500s are wired differently (as built); `config.h` picks the pins by the firmware build (`-e left` / `-e right`).
 
 | W5500 board | ESP32 | Notes |
 |---|---|---|
 | 3.3V (or V, 3V3) | 3V3 | About 130 mA peak, from the DevKit's regulator. Leave a 5V pin unconnected. Put a 100 µF and a 100 nF capacitor across 3.3V and GND at the W5500 board ("If the link drops out" below) |
 | GND | GND | |
-| SCLK (SCK) | GPIO 16 | 8 MHz SPI (`W5500_SPI_MHZ`); keep the wires short (under about 10 cm) |
-| MOSI (MO) | GPIO 17 | |
-| MISO (MI) | GPIO 34 | an input-only GPIO, fine for MISO |
-| SCS (CS, SS) | GPIO 5 | a strapping pin, but its boot level (high) is the idle level of a chip select: no pull-down on it |
-| INT | GPIO 35 | input-only. Without this wire, set `W5500_INT_PIN -1`: the driver then polls every 10 ms |
+| SCLK (SCK) | left GPIO 18, right GPIO 16 | 8 MHz SPI (`W5500_SPI_MHZ`); keep the wires short (under about 10 cm) |
+| MOSI (MO) | left GPIO 23, right GPIO 17 | |
+| MISO (MI) | left GPIO 19, right GPIO 34 | GPIO 34 is input-only, fine for MISO |
+| SCS (CS, SS) | GPIO 5 (both) | a strapping pin, but its boot level (high) is the idle level of a chip select: no pull-down on it |
+| INT | left not wired (`-1`, polled every 10 ms), right GPIO 35 | input-only |
 | RST | GPIO 4 | the driver resets the W5500 at start-up |
 
 | Motor driver | DIR | PWM |
 |---|---|---|
 | Front (FL on the left board, FR on the right) | GPIO 25 | GPIO 26 |
-| Rear (RL on the left board, RR on the right) | GPIO 22 | GPIO 23 |
+| Rear (RL on the left board, RR on the right) | GPIO 22 | left GPIO 27 (23 is its W5500 MOSI), right GPIO 23 |
 | Middle (not driven; `DRIVE_MIDDLE_WHEEL`) | GPIO 32 | GPIO 33 |
 
 None of the motor pins is a strapping pin. GPIO 21 stays free for the profiling build's loop marker.
