@@ -121,7 +121,9 @@ void send_profile() {
 void setup() {
   setup_motor(kFrontMotor);
   setup_motor(kRearMotor);
+#if HAS_MIDDLE_MOTOR
   setup_motor(kMiddleMotor);
+#endif
   pinMode(STATUS_LED_PIN, OUTPUT);
   reset_reason = static_cast<uint8_t>(esp_reset_reason());
   Serial.begin(SERIAL_BAUD);  // bring-up text only

@@ -87,18 +87,29 @@ struct MotorPins {
   uint8_t forward_level;
 };
 
-// Both boards are wired the same way: a front and a rear motor driver (no strapping pins among them). The motors of
+// Each board has a front and a rear motor driver. The motors of
 // the right side are mounted mirrored; if a wheel turns backward on the bench (README, "First test on the bench"),
 // flip its forward_level here for that side and reflash that board.
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
-static const MotorPins kFrontMotor = {25, 26, 1};
-static const MotorPins kRearMotor = {22, 27, 1};  // PWM on 27: GPIO 23 is this board's W5500 MOSI
+// As wired on the left board. GPIO 12 (rear DIR) is a strapping pin: if the board fails to boot with the motor
+// driver connected (the driver pulls it high at power-up), move that wire to a free non-strapping GPIO.
+static const MotorPins kFrontMotor = {32, 33, 1};
+static const MotorPins kRearMotor = {12, 13, 1};
 #else
 static const MotorPins kFrontMotor = {25, 26, 1};
 static const MotorPins kRearMotor = {22, 23, 1};
 #endif
 
 // The middle wheel of the 6-wheel chassis on this side. Not driven on this rover; its pins are held at PWM 0.
-// Set DRIVE_MIDDLE_WHEEL to 1 to drive it with the average of the front and rear wheels.
+// Set DRIVE_MIDDLE_WHEEL to 1 to drive it with the average of the front and rear wheels. The left board has no middle
+// motor pins (32/33 are its front motor).
 #define DRIVE_MIDDLE_WHEEL 0
+#if DRIVE_SIDE == DRIVE_SIDE_RIGHT
+#define HAS_MIDDLE_MOTOR 1
 static const MotorPins kMiddleMotor = {32, 33, 0};
+#else
+#define HAS_MIDDLE_MOTOR 0
+#endif
+#if DRIVE_MIDDLE_WHEEL && !HAS_MIDDLE_MOTOR
+#error "DRIVE_MIDDLE_WHEEL needs middle motor pins on this side"
+#endif

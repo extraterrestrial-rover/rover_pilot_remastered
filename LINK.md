@@ -68,11 +68,14 @@ boards' W5500s are wired differently (as built); `config.h` picks the pins by th
 
 | Motor driver | DIR | PWM |
 |---|---|---|
-| Front (FL on the left board, FR on the right) | GPIO 25 | GPIO 26 |
-| Rear (RL on the left board, RR on the right) | GPIO 22 | left GPIO 27 (23 is its W5500 MOSI), right GPIO 23 |
-| Middle (not driven; `DRIVE_MIDDLE_WHEEL`) | GPIO 32 | GPIO 33 |
+| Left front (FL) | GPIO 32 | GPIO 33 |
+| Left rear (RL) | GPIO 12 | GPIO 13 |
+| Right front (FR) | GPIO 25 | GPIO 26 |
+| Right rear (RR) | GPIO 22 | GPIO 23 |
+| Right middle (not driven; `DRIVE_MIDDLE_WHEEL`) | GPIO 32 | GPIO 33 |
 
-None of the motor pins is a strapping pin. GPIO 21 stays free for the profiling build's loop marker.
+GPIO 12 (left rear DIR) is a strapping pin: if the left board fails to boot with its motor driver connected (the
+driver pulls it high at power-up), move that wire to a free non-strapping GPIO and update `config.h`. GPIO 21 stays free for the profiling build's loop marker.
 
 **Power, and the kill switch.** Each ESP32 runs from the rover battery through a 5 V buck converter into its 5V (VIN)
 pin, after the kill switch. The kill switch therefore turns the ESP32s off with the motors, and they boot with the
