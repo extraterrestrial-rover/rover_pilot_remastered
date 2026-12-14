@@ -1,13 +1,13 @@
-"""UDP link to the drive ESP32's W5500 (LINK.md): the same packets as over USB, carried in datagrams. No ROS needed.
+"""UDP link to one drive ESP32's W5500 (LINK.md): the same packets as over USB, carried in datagrams. No ROS needed.
 
-The ESP32 listens on 192.168.77.2:47700 and sends DRIVE_STATUS to the PC's port 47701 (the addresses of the rover's
-CAN master, telemetry_dashboard protocol/ETHERNET_LINK.md). Each datagram carries complete packets, each ending in
-0x00; a cut-off tail is rejected, and only datagrams from the ESP32's address are accepted. Nothing here blocks.
+The rover has two ESP32s on its network switch, reached over the radio: left 192.168.1.71 and right 192.168.1.72, both
+listening on port 47700. They send DRIVE_STATUS to the base station's port 47701 (left) and 47702 (right), so each
+side has a UdpLink of its own. Each datagram carries complete packets, each ending in 0x00; a cut-off tail is
+rejected, and only datagrams from that ESP32's address are accepted. Nothing here blocks.
 
-With `interface` set (the PC port the ESP32 is plugged into), Linux sends only through that port (IP_UNICAST_IF, no
-privileges needed): when the cable is out, NetworkManager removes the port's address, and without the pin the
-commands would follow the default route out of the radio port. The port's carrier (cable in, other end powered) is
-reported too, which tells "cable out" apart from "ESP32 silent".
+With `interface` set (the base station's port to the radio), Linux sends only through that port (IP_UNICAST_IF, no
+privileges needed), so with the radio cable out the commands cannot leave through Wi-Fi or another port. The port's
+carrier (cable in, other end powered) is reported too, which tells "cable out" apart from "ESP32 silent".
 """
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from pathlib import Path
 
 from rover_pilot_remastered import protocol
 
-DEFAULT_MASTER = ('192.168.77.2', 47700)
-DEFAULT_LOCAL_PORT = 47701
+DEFAULT_LEFT = ('192.168.1.71', 47700)  # firmware/include/config.h LEFT_ESP_IP_OCTETS, ESP_UDP_PORT
+DEFAULT_RIGHT = ('192.168.1.72', 47700)
+DEFAULT_MASTER = DEFAULT_LEFT
+DEFAULT_LOCAL_PORT = 47701  # LEFT_BASE_UDP_PORT; the right side's is 47702
 IP_UNICAST_IF = getattr(socket, 'IP_UNICAST_IF', 50)  # Linux <linux/in.h>; not every Python exports it
 CARRIER_CHECK_S = 0.5
 MAX_DATAGRAMS_PER_CALL = 64  # the ESP32 sends 10 a second; more than this in one call is a flood or a failing socket
@@ -61,7 +63,7 @@ class UdpLink:
 
     def open(self) -> None:
         """Binds the PC's port on every address, so it works while the cable is out and the port has no address.
-        Raises OSError, for example EADDRINUSE when another program (the CAN bridge, a second drive_node) has it."""
+        Raises OSError, for example EADDRINUSE when another program (a second drive_node, a bench tool) has it."""
         self._master_ip = socket.gethostbyname(self.master_host)
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setblocking(False)

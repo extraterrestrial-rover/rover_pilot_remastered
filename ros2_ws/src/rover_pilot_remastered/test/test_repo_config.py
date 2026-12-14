@@ -14,4 +14,6 @@ def test_the_firmware_platform_is_pinned():
     assert platform.startswith('https://github.com/pioarduino/platform-espressif32/releases/download/'), platform
     release = platform.split('/download/')[1].split('/')[0]
     assert release[0].isdigit(), f'"{release}" is a moving tag, not a release'
-    assert config['env:profile']['extends'] == 'env:esp32doit-devkit-v1'  # the profiling build uses the same platform
+    for side in ('left', 'right'):  # both boards and their profiling builds use the same platform
+        assert config[f'env:{side}']['extends'] == 'env:esp32doit-devkit-v1'
+        assert config[f'env:profile-{side}']['extends'] == f'env:{side}'

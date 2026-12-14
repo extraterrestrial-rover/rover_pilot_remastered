@@ -16,9 +16,9 @@ def free_port() -> int:
 
 
 def test_wheel_test_says_so_when_the_esp32_does_not_answer():
-    simulator = fake_esp.Simulator(port=free_port(), pc=('127.0.0.1', free_port()))
+    simulator = fake_esp.Simulator(port=free_port(), pc_ports=(free_port(), free_port()))
     try:
-        simulator.unplug()  # the Ethernet cable is out
+        simulator.unplug('right')  # the right ESP32's link is out
         result = subprocess.run([sys.executable, str(TOOLS / 'wheel_test.py'), *simulator.tool_arguments, '--seconds', '0.5'],
                                 capture_output=True, text=True, timeout=60)
     finally:

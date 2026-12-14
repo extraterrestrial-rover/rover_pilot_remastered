@@ -17,14 +17,14 @@ namespace {
 
 constexpr uint32_t kRetryMs = 2000;
 const uint8_t kEspIp[4] = {ESP_IP_OCTETS};
-const uint8_t kPcIp[4] = {PC_IP_OCTETS};
+const uint8_t kBaseIp[4] = {BASE_IP_OCTETS};
 const uint8_t kNetmask[4] = {NETMASK_OCTETS};
 
 bool started = false;
 int sock = -1;
 bool link_was_up = false;
 uint32_t last_attempt_ms = 0;
-sockaddr_in pc_address = {};
+sockaddr_in base_address = {};
 
 IPAddress address(const uint8_t (&octets)[4]) { return IPAddress(octets[0], octets[1], octets[2], octets[3]); }
 
@@ -48,7 +48,7 @@ bool start() {
     ETH.end();
     return false;
   }
-  // Static address, no gateway: the PC is on the same two-device subnet.
+  // Static address, no gateway: the base station is on the same subnet, through the switch and the radio.
   if (ETH.config(address(kEspIp), IPAddress(0, 0, 0, 0), address(kNetmask)) && open_socket()) return true;
   ETH.end();  // so the next attempt starts from scratch
   return false;
@@ -57,13 +57,14 @@ bool start() {
 }  // namespace
 
 bool begin() {
-  pc_address.sin_family = AF_INET;
-  pc_address.sin_port = htons(PC_UDP_PORT);
-  memcpy(&pc_address.sin_addr.s_addr, kPcIp, sizeof(kPcIp));  // the octets in order are network byte order
+  base_address.sin_family = AF_INET;
+  base_address.sin_port = htons(BASE_UDP_PORT);
+  memcpy(&base_address.sin_addr.s_addr, kBaseIp, sizeof(kBaseIp));  // the octets in order are network byte order
   started = start();
-  Serial.printf("drive ESP32 fw %d.%d.%d: W5500 %s; %d.%d.%d.%d:%d -> %d.%d.%d.%d:%d\n", FIRMWARE_VERSION_MAJOR,
+  Serial.printf("drive ESP32 (" DRIVE_SIDE_NAME ") fw %d.%d.%d: W5500 %s; %d.%d.%d.%d:%d -> %d.%d.%d.%d:%d\n", FIRMWARE_VERSION_MAJOR,
                 FIRMWARE_VERSION_MINOR, FIRMWARE_VERSION_PATCH, started ? "started" : "NOT answering (check SPI wiring)",
-                kEspIp[0], kEspIp[1], kEspIp[2], kEspIp[3], ESP_UDP_PORT, kPcIp[0], kPcIp[1], kPcIp[2], kPcIp[3], PC_UDP_PORT);
+                kEspIp[0], kEspIp[1], kEspIp[2], kEspIp[3], ESP_UDP_PORT, kBaseIp[0], kBaseIp[1], kBaseIp[2], kBaseIp[3],
+                BASE_UDP_PORT);
   return started;
 }
 
@@ -78,7 +79,7 @@ void service(uint32_t now_ms) {
   const bool up = ETH.linkUp();
   if (up != link_was_up) {
     link_was_up = up;
-    Serial.println(up ? "Ethernet link up" : "Ethernet link down (cable, or the PC's port is off)");
+    Serial.println(up ? "Ethernet link up" : "Ethernet link down (cable, or the switch is off)");
   }
 }
 
@@ -94,8 +95,8 @@ size_t receive(uint8_t* buffer, size_t size, uint8_t (&source_ip)[4]) {
 
 bool send(const uint8_t* data, size_t length) {
   if (sock < 0 || !ETH.linkUp()) return false;
-  return lwip_sendto(sock, data, length, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&pc_address),
-                     sizeof(pc_address)) == static_cast<int>(length);
+  return lwip_sendto(sock, data, length, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&base_address),
+                     sizeof(base_address)) == static_cast<int>(length);
 }
 
 }  // namespace net

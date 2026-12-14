@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Dress rehearsal of the bench test (README, "First test on the bench" and "Daily workflow") without hardware.
 
-Runs the real launch files and parameter files (`ros2 launch ... rover.launch.py` / `base_station.launch.py`) against
+Runs the real launch files and parameter files (`ros2 launch ... drive.launch.py` / `base_station.launch.py drive:=false`) against
 the simulated ESP32, presses the PS5 buttons in the README's order, and times every stop. Stand-ins: the ESP32 is
-fake_esp.Simulator on this branch's link (LINK.md) inside this process; the PS5 is this script publishing /joy the way
+fake_esp.Simulator (the left and right ESP32s) on this branch's link (LINK.md) inside this process; the PS5 is this script publishing /joy the way
 joy_node does (20 Hz autorepeat), with the axis and button numbers from config/drive.yaml; "unplugging" either of them
 stops it. Nothing touches real hardware.
 
@@ -133,7 +133,7 @@ class Rehearsal:
 
     def on_diagnostics(self, message: DiagnosticArray) -> None:
         for status in message.status:
-            if status.name == 'rover drive':
+            if status.name == 'rover drive left':
                 self.diagnostics = {item.key: item.value for item in status.values} | {'_message': status.message}
 
     # ------------------------------------------------------------------ helpers
@@ -168,10 +168,10 @@ class Rehearsal:
         return bool(ok)
 
     def start_rover(self) -> None:
-        self.rover = Launch('rover', self.logs, 'rover.launch.py', *self.esp.launch_arguments, f'wheels:={self.wheels}')
+        self.rover = Launch('drive', self.logs, 'drive.launch.py', *self.esp.launch_arguments, f'wheels:={self.wheels}')
 
     def start_base(self) -> None:
-        self.base = Launch('base_station', self.logs, 'base_station.launch.py', f'wheels:={self.wheels}')
+        self.base = Launch('base_station', self.logs, 'base_station.launch.py', 'drive:=false', f'wheels:={self.wheels}')
 
     def release(self) -> bool:
         """Centre the sticks and press Options, as the operator does; True once the ESP32 drives."""
@@ -236,7 +236,7 @@ class Rehearsal:
         self.esp.close()
         self.esp = fake_esp.Simulator()  # a freshly booted ESP32, so only the drive node can move it out of BOOT
 
-        print('\n2. Daily workflow: launch the rover and the base station', flush=True)
+        print('\n2. Daily workflow: launch the drive node and the base station', flush=True)
         self.start_rover()
         self.start_base()
         # The teleop starts latched, so the first thing the ESP32 hears from the drive node is an e-stop.
@@ -303,33 +303,55 @@ class Rehearsal:
         self.drive_forward()
         self.rover.interrupt()
         latency = self.wait(lambda s: s[1] == STOPPED, 2.0)
-        self.check('Ctrl-C on the rover launch: wheels stop before the firmware timeout', latency is not None and latency < 0.3,
+        self.check('Ctrl-C on the drive launch: wheels stop before the firmware timeout', latency is not None and latency < 0.3,
                    f'{latency:.3f} s, {self.describe()}' if latency is not None else self.describe())
         code = self.rover.wait_exit()
-        self.check('the drive node e-stopped the ESP32 on its way out', self.state() == (fake_esp.ESTOP, STOPPED), f'{self.describe()}, launch exit {code}')
-        self.check('rover shutdown without a traceback', 'Traceback' not in self.rover.text() and code == 0, f'launch exit {code}')
+        self.check('the drive node e-stopped both ESP32s on its way out', self.state() == (fake_esp.ESTOP, STOPPED), f'{self.describe()}, launch exit {code}')
+        self.check('drive node shutdown without a traceback', 'Traceback' not in self.rover.text() and code == 0, f'launch exit {code}')
         self.ps5.set(left_y=0.5)
         self.start_rover()
         time.sleep(4.0)
-        self.check('rover relaunched with a stick pushed: the ESP32 waits for neutral',
+        self.check('drive node relaunched with a stick pushed: the ESP32s wait for neutral',
                    self.state() is not None and self.state()[1] == STOPPED and self.state()[0] in (fake_esp.ESTOP, fake_esp.WAIT_NEUTRAL))
         self.ps5.set()
         self.check('sticks centred: driving again', self.wait(lambda s: s == (fake_esp.DRIVING, STOPPED), 2.0) is not None)
 
         self.drive_forward()
-        self.esp.unplug()  # the link cable is pulled (over USB the ESP32 loses its power with it)
+        self.esp.unplug()  # the radio link drops: neither ESP32 hears the base station
         time.sleep(1.5)
-        self.check('link cable pulled: the drive node notices and keeps running',
+        self.check('radio link lost: the drive node notices and keeps running',
                    'lost' in self.rover.text() and self.rover.process.poll() is None, 'link lost logged' if 'lost' in self.rover.text() else 'not logged')
         self.esp.plug()
-        self.check('link back with the stick still pushed: the ESP32 waits for neutral',
-                   self.wait(lambda s: s[0] == fake_esp.WAIT_NEUTRAL, 4.0) is not None and self.holds(lambda s: s[1] == STOPPED, 0.5))
+        # The drive node's SideGuard holds both in ESTOP until the sticks are centred; either way nothing moves.
+        self.check('link back with the stick still pushed: the ESP32s wait for neutral',
+                   self.wait(lambda s: s[0] in (fake_esp.ESTOP, fake_esp.WAIT_NEUTRAL), 4.0) is not None
+                   and self.holds(lambda s: s[1] == STOPPED, 1.5))
+        self.ps5.set()
+        self.check('sticks centred: driving again', self.wait(lambda s: s == (fake_esp.DRIVING, STOPPED), 2.0) is not None)
+
+        self.drive_forward()
+        self.esp.unplug('right')  # only the right ESP32 goes quiet (its power, its cable to the switch)
+        latency = self.wait(lambda s: s[1] == STOPPED, 2.0)
+        self.check('right ESP32 lost while driving: the left side stops too', latency is not None and latency < 1.0,
+                   f'{latency:.3f} s' if latency is not None else self.describe())
+        self.check('the left ESP32 is e-stopped, not driving alone', self.esp.side_state('left')[0] == fake_esp.ESTOP,
+                   NAMES[self.esp.side_state('left')[0]])
+        self.esp.plug('right')
+        self.check('right ESP32 back with the stick still pushed: nothing moves until neutral',
+                   self.holds(lambda s: s[1] == STOPPED, 1.5))
+        self.ps5.set()
+        self.check('sticks centred: driving again', self.wait(lambda s: s == (fake_esp.DRIVING, STOPPED), 2.0) is not None)
+
+        self.drive_forward()
+        self.esp.reset('left')  # the left ESP32 reboots (EN) with the stick pushed
+        self.check('left ESP32 reset with the stick pushed: the right side stops too, until centred',
+                   self.wait(lambda s: s[1] == STOPPED, 1.0) is not None and self.holds(lambda s: s[1] == STOPPED, 1.0))
         self.ps5.set()
         self.check('sticks centred: driving again', self.wait(lambda s: s == (fake_esp.DRIVING, STOPPED), 2.0) is not None)
 
         self.drive_forward()
         self.esp.reset()  # EN button with the stick pushed
-        self.check('ESP32 reset (EN) with the stick pushed: it does not move until centred',
+        self.check('both ESP32s reset (EN) with the stick pushed: they do not move until centred',
                    self.wait(lambda s: s[0] == fake_esp.WAIT_NEUTRAL, 1.0) is not None and self.holds(lambda s: s[1] == STOPPED, 1.0))
         self.ps5.set()
         self.check('sticks centred: driving again', self.wait(lambda s: s == (fake_esp.DRIVING, STOPPED), 2.0) is not None)
@@ -342,7 +364,7 @@ class Rehearsal:
         self.check('/diagnostics: esp_rx_bad stays 0', diagnostics.get('esp_rx_bad') == '0', diagnostics.get('esp_rx_bad', 'none'))
         self.check('/diagnostics: driving', diagnostics.get('_message') == 'driving', diagnostics.get('_message', 'none'))
 
-        print('\n6. End of the session: Circle, then Ctrl-C on both machines', flush=True)
+        print('\n6. End of the session: Circle, then Ctrl-C on both launches', flush=True)
         self.ps5.press(CIRCLE)
         self.check('Circle: e-stop', self.wait(lambda s: s == (fake_esp.ESTOP, STOPPED), 1.0) is not None)
         self.base.ctrl_c()
