@@ -18,20 +18,33 @@
 // USB: flashing only, plus a few lines of bring-up text at this baud. The packets travel over Ethernet.
 #define SERIAL_BAUD 115200
 
+<<<<<<< HEAD
 // The W5500 module on SPI. The ESP32's usual SPI pins are not used, so the bus is routed to free GPIOs; at this clock
 // that works through the GPIO matrix.
 // SCLK, MOSI, MISO and INT differ between the boards as they are wired: the left board uses the ESP32's native VSPI
 // pins (18/23/19) and has no INT wire; the right one uses free GPIOs through the GPIO matrix.
+=======
+// W5500 SPI wiring. The left ESP32 (192.168.1.71) uses the pins wired on that
+// board; the right ESP32 (192.168.1.72) keeps the original pin assignment.
+>>>>>>> cf2386b (W5500 working)
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
 #define W5500_SCLK_PIN 18
 #define W5500_MOSI_PIN 23
 #define W5500_MISO_PIN 19
+<<<<<<< HEAD
 #define W5500_INT_PIN -1   // not wired: the driver polls the W5500 every 10 ms
+=======
+#define W5500_INT_PIN -1   // left-board INT is not wired; use polling
+>>>>>>> cf2386b (W5500 working)
 #else
 #define W5500_SCLK_PIN 16
 #define W5500_MOSI_PIN 17
 #define W5500_MISO_PIN 34  // input-only GPIO: fine for an input
+<<<<<<< HEAD
 #define W5500_INT_PIN 35   // input-only GPIO; -1 if INT is not wired (the driver then polls the W5500 every 10 ms)
+=======
+#define W5500_INT_PIN 35   // right-board INT wire
+>>>>>>> cf2386b (W5500 working)
 #endif
 #define W5500_CS_PIN 5     // a strapping pin, but its boot level (high) is a chip select's idle level
 #define W5500_RST_PIN 4
@@ -40,7 +53,7 @@
 // Addresses on the radio network (the MikroTik link, 192.168.1.0/24). Each ESP32 has a static address and takes
 // commands only from the base station laptop's address, which must therefore be static too. All three must match the
 // drive node's left_host / right_host (config/drive.yaml) and the base station's network settings (LINK.md).
-#define BASE_IP_OCTETS 192, 168, 1, 50
+#define BASE_IP_OCTETS 192, 168, 1, 2
 #define LEFT_ESP_IP_OCTETS 192, 168, 1, 71
 #define RIGHT_ESP_IP_OCTETS 192, 168, 1, 72
 #define NETMASK_OCTETS 255, 255, 255, 0
@@ -91,13 +104,18 @@ struct MotorPins {
 // the right side are mounted mirrored; if a wheel turns backward on the bench (README, "First test on the bench"),
 // flip its forward_level here for that side and reflash that board.
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
+<<<<<<< HEAD
 // As wired on the left board. GPIO 12 (rear DIR) is a strapping pin: if the board fails to boot with the motor
 // driver connected (the driver pulls it high at power-up), move that wire to a free non-strapping GPIO.
 static const MotorPins kFrontMotor = {32, 33, 1};
 static const MotorPins kRearMotor = {12, 13, 1};
+=======
+static const MotorPins kFrontMotor = {32, 33, 1};
+static const MotorPins kRearMotor = {12, 14, 1};
+>>>>>>> cf2386b (W5500 working)
 #else
 static const MotorPins kFrontMotor = {25, 26, 1};
-static const MotorPins kRearMotor = {22, 23, 1};
+static const MotorPins kRearMotor = {12, 13, 1};
 #endif
 
 // The middle wheel of the 6-wheel chassis on this side. Not driven on this rover; its pins are held at PWM 0.
