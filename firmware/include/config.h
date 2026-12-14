@@ -104,15 +104,8 @@ struct MotorPins {
 // the right side are mounted mirrored; if a wheel turns backward on the bench (README, "First test on the bench"),
 // flip its forward_level here for that side and reflash that board.
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
-<<<<<<< HEAD
-// As wired on the left board. GPIO 12 (rear DIR) is a strapping pin: if the board fails to boot with the motor
-// driver connected (the driver pulls it high at power-up), move that wire to a free non-strapping GPIO.
-static const MotorPins kFrontMotor = {32, 33, 1};
-static const MotorPins kRearMotor = {12, 13, 1};
-=======
 static const MotorPins kFrontMotor = {32, 33, 1};
 static const MotorPins kRearMotor = {12, 14, 1};
->>>>>>> cf2386b (W5500 working)
 #else
 static const MotorPins kFrontMotor = {25, 26, 1};
 static const MotorPins kRearMotor = {12, 13, 1};
