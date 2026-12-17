@@ -15,36 +15,23 @@
 #error "Build with -e left or -e right (DRIVE_SIDE): each ESP32 drives one side of the rover"
 #endif
 
-// USB: flashing only, plus a few lines of bring-up text at this baud. The packets travel over Ethernet.
+// USB: flashing, bring-up text and optional encoder counts. The packets travel over Ethernet.
 #define SERIAL_BAUD 115200
 
-<<<<<<< HEAD
 // The W5500 module on SPI. The ESP32's usual SPI pins are not used, so the bus is routed to free GPIOs; at this clock
 // that works through the GPIO matrix.
 // SCLK, MOSI, MISO and INT differ between the boards as they are wired: the left board uses the ESP32's native VSPI
 // pins (18/23/19) and has no INT wire; the right one uses free GPIOs through the GPIO matrix.
-=======
-// W5500 SPI wiring. The left ESP32 (192.168.1.71) uses the pins wired on that
-// board; the right ESP32 (192.168.1.72) keeps the original pin assignment.
->>>>>>> cf2386b (W5500 working)
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
 #define W5500_SCLK_PIN 18
 #define W5500_MOSI_PIN 23
 #define W5500_MISO_PIN 19
-<<<<<<< HEAD
 #define W5500_INT_PIN -1   // not wired: the driver polls the W5500 every 10 ms
-=======
-#define W5500_INT_PIN -1   // left-board INT is not wired; use polling
->>>>>>> cf2386b (W5500 working)
 #else
 #define W5500_SCLK_PIN 16
 #define W5500_MOSI_PIN 17
 #define W5500_MISO_PIN 34  // input-only GPIO: fine for an input
-<<<<<<< HEAD
 #define W5500_INT_PIN 35   // input-only GPIO; -1 if INT is not wired (the driver then polls the W5500 every 10 ms)
-=======
-#define W5500_INT_PIN 35   // right-board INT wire
->>>>>>> cf2386b (W5500 working)
 #endif
 #define W5500_CS_PIN 5     // a strapping pin, but its boot level (high) is a chip select's idle level
 #define W5500_RST_PIN 4
@@ -104,11 +91,11 @@ struct MotorPins {
 // the right side are mounted mirrored; if a wheel turns backward on the bench (README, "First test on the bench"),
 // flip its forward_level here for that side and reflash that board.
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
-static const MotorPins kFrontMotor = {32, 33, 1};
-static const MotorPins kRearMotor = {12, 14, 1};
+constexpr MotorPins kFrontMotor = {32, 33, 1};
+constexpr MotorPins kRearMotor = {12, 14, 1};
 #else
-static const MotorPins kFrontMotor = {25, 26, 1};
-static const MotorPins kRearMotor = {12, 13, 1};
+constexpr MotorPins kFrontMotor = {25, 26, 1};
+constexpr MotorPins kRearMotor = {12, 13, 1};
 #endif
 
 // The middle wheel of the 6-wheel chassis on this side. Not driven on this rover; its pins are held at PWM 0.
@@ -117,10 +104,28 @@ static const MotorPins kRearMotor = {12, 13, 1};
 #define DRIVE_MIDDLE_WHEEL 0
 #if DRIVE_SIDE == DRIVE_SIDE_RIGHT
 #define HAS_MIDDLE_MOTOR 1
-static const MotorPins kMiddleMotor = {32, 33, 0};
+constexpr MotorPins kMiddleMotor = {32, 33, 0};
 #else
 #define HAS_MIDDLE_MOTOR 0
 #endif
 #if DRIVE_MIDDLE_WHEEL && !HAS_MIDDLE_MOTOR
 #error "DRIVE_MIDDLE_WHEEL needs middle motor pins on this side"
+#endif
+
+// Optional A/B wheel encoders. Check these example GPIOs against the wiring before enabling.
+#ifndef DRIVE_ENCODERS
+#define DRIVE_ENCODERS 0
+#endif
+#if DRIVE_ENCODERS
+struct EncoderPins {
+  int a;
+  int b;
+};
+#if DRIVE_SIDE == DRIVE_SIDE_LEFT
+constexpr EncoderPins kFrontEncoder = {12, 14};
+constexpr EncoderPins kRearEncoder = {25, 26};
+#else
+constexpr EncoderPins kFrontEncoder = {18, 19};
+constexpr EncoderPins kRearEncoder = {27, 14};
+#endif
 #endif
