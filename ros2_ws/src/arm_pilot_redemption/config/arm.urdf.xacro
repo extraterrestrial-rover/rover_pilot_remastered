@@ -4,7 +4,26 @@
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="urdf_version_2">
   <xacro:arg name="use_mock_hardware" default="false"/>
   <xacro:arg name="serial_port" default="/dev/arm-master"/>
+  <xacro:arg name="use_zed" default="false"/>
+  <xacro:arg name="zed_name" default="zed"/>
+  <xacro:arg name="zed_xyz" default="-0.20 0.095 0.005"/>
+  <xacro:arg name="zed_rpy" default="0 -0.15 1.5708"/>
   <xacro:include filename="$(find arm_pilot_redemption)/description/urdf/urdf_version_2.urdf"/>
   <xacro:include filename="$(find arm_pilot_redemption)/config/arm.ros2_control.xacro"/>
   <xacro:arm_ros2_control use_mock_hardware="$(arg use_mock_hardware)" serial_port="$(arg serial_port)"/>
+
+  <!-- Optional ZED2i mount on base_link (enabled by arm_zed.launch.py with use_zed:=true). -->
+  <xacro:if value="$(arg use_zed)">
+    <xacro:include filename="$(find zed_description)/urdf/zed_macro.urdf.xacro"/>
+    <xacro:zed_camera name="$(arg zed_name)" model="zed2i">
+      <gnss_origin>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+      </gnss_origin>
+    </xacro:zed_camera>
+    <joint name="zed_camera_joint" type="fixed">
+      <parent link="base_link"/>
+      <child link="$(arg zed_name)_camera_link"/>
+      <origin xyz="$(arg zed_xyz)" rpy="$(arg zed_rpy)"/>
+    </joint>
+  </xacro:if>
 </robot>

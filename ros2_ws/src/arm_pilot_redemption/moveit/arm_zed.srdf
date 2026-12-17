@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SRDF for urdf_version_2 with the ZED2i camera mounted on base_link (arm_zed.launch.py). -->
+<robot name="urdf_version_2">
+    <group name="arm_group">
+        <!-- Joints 2, 3, 4 only: joint 1 (base yaw) has no motor yet, so MoveIt must never plan with it. -->
+        <chain base_link="1" tip_link="4"/>
+    </group>
+    <group name="hand">
+        <link name="5"/>
+        <link name="5.1"/>
+        <joint name="5"/>
+        <joint name="5.1"/>
+    </group>
+    <group_state name="home" group="arm_group">
+        <joint name="2" value="0"/>
+        <joint name="3" value="0"/>
+        <joint name="4" value="0"/>
+    </group_state>
+    <group_state name="open" group="hand">
+        <joint name="5" value="0"/>
+        <joint name="5.1" value="0"/>
+    </group_state>
+    <group_state name="close" group="hand">
+        <joint name="5" value="0.03"/>
+        <joint name="5.1" value="-0.03"/>
+    </group_state>
+    <end_effector name="hand" parent_link="4" group="hand" parent_group="arm_group"/>
+    <virtual_joint name="virtual_joint" type="fixed" parent_frame="world" child_link="base_link"/>
+    <disable_collisions link1="base_link" link2="1" reason="Adjacent"/>
+    <disable_collisions link1="base_link" link2="2" reason="Never"/>
+    <disable_collisions link1="base_link" link2="3" reason="Never"/>
+    <disable_collisions link1="base_link" link2="4" reason="Never"/>
+    <disable_collisions link1="base_link" link2="5" reason="Never"/>
+    <disable_collisions link1="base_link" link2="5.1" reason="Never"/>
+    <disable_collisions link1="base_link" link2="zed_camera_center" reason="Adjacent"/>
+    <disable_collisions link1="1" link2="2" reason="Adjacent"/>
+    <disable_collisions link1="1" link2="3" reason="Never"/>
+    <disable_collisions link1="1" link2="4" reason="Never"/>
+    <disable_collisions link1="1" link2="5" reason="Never"/>
+    <disable_collisions link1="1" link2="5.1" reason="Never"/>
+    <disable_collisions link1="1" link2="zed_camera_center" reason="Never"/>
+    <disable_collisions link1="2" link2="3" reason="Adjacent"/>
+    <disable_collisions link1="2" link2="4" reason="Never"/>
+    <disable_collisions link1="2" link2="5" reason="Never"/>
+    <disable_collisions link1="2" link2="5.1" reason="Never"/>
+    <disable_collisions link1="3" link2="4" reason="Adjacent"/>
+    <disable_collisions link1="3" link2="5" reason="Never"/>
+    <disable_collisions link1="3" link2="5.1" reason="Never"/>
+    <disable_collisions link1="4" link2="5" reason="Adjacent"/>
+    <disable_collisions link1="4" link2="5.1" reason="Adjacent"/>
+    <disable_collisions link1="5" link2="5.1" reason="Never"/>
+</robot>
+

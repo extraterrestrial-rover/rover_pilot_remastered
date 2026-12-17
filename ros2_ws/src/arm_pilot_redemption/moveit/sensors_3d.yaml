@@ -1,0 +1,14 @@
+# MoveIt 2 3D perception config for the ZED2i stereo camera.
+# Subscribes to zed_wrapper's registered point cloud and populates the MoveIt Planning Scene OctoMap
+# while self-filtering the arm's own links from the cloud.
+sensors:
+  - zed2i_pointcloud
+zed2i_pointcloud:
+  sensor_plugin: occupancy_map_monitor/PointCloudOctomapUpdater
+  point_cloud_topic: /zed/zed_node/point_cloud/cloud_registered
+  max_range: 1.5
+  point_subsample: 2
+  padding_offset: 0.05
+  padding_scale: 1.2
+  max_update_rate: 5.0
+  filtered_cloud_topic: filtered_cloud
