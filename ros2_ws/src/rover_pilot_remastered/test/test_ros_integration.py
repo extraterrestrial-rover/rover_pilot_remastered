@@ -1,7 +1,6 @@
-"""Joystick -> base_teleop -> /cmd_vel + /rover/estop -> drive_node -> UDP -> simulated ESP32, through real ROS 2.
+"""Joystick -> base_teleop -> /cmd_vel + /rover/estop -> drive_node -> UDP -> the two simulated ESP32s, through ROS 2.
 
-drive_node and base_teleop run as separate processes, as on the rover and the base station; this test publishes
-/joy and watches the simulated ESP32. Needs a sourced ROS 2 environment (skipped otherwise):
+drive_node and base_teleop run as separate processes; this test publishes /joy and watches the simulated ESP32s. Needs a sourced ROS 2 environment (skipped otherwise):
     source /opt/ros/humble/setup.bash && python3 -m pytest test/test_ros_integration.py
 
 These tests release the e-stop and command full speed. conftest.py puts them in a ROS domain of their own (87, or
@@ -46,13 +45,16 @@ def start(module: str, *ros_args: str) -> subprocess.Popen:
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
-def simulated_esp():
-    """A simulated ESP32 on a free loopback port, and the drive_node parameters that reach it."""
+def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind(('127.0.0.1', 0))
-        pc_port = probe.getsockname()[1]  # for drive_node; free a moment ago
-    fake, (host, port) = fake_esp.start_in_background(pc=('127.0.0.1', pc_port))
-    return fake, ['-p', f'master_host:={host}', '-p', f'master_port:={port}', '-p', f'local_port:={pc_port}']
+        return probe.getsockname()[1]  # free a moment ago
+
+
+def simulated_esp():
+    """The two simulated ESP32s on free loopback ports, and the drive_node parameters that reach them."""
+    simulator = fake_esp.Simulator(port=free_port(), pc_ports=(free_port(), free_port()))
+    return simulator, simulator.node_parameters
 
 
 def test_joystick_to_wheels_through_ros():
@@ -63,8 +65,7 @@ def test_joystick_to_wheels_through_ros():
     publisher = node.create_publisher(Joy, '/joy', 1)
 
     def esp():
-        with fake.lock:
-            return fake.controller.state, fake.controller.pwm()
+        return fake.state()
 
     def hold(until=None, timeout=1.0, left_y=0.0, right_x=0.0, pressed=()):
         """Publish one joystick state at 50 Hz until `until(esp())` holds (returns the elapsed time) or the timeout."""
@@ -116,7 +117,7 @@ def test_joystick_to_wheels_through_ros():
                 process.kill()
         node.destroy_node()
         rclpy.shutdown()
-        fake.stop_event.set()
+        fake.close()
 
 
 @pytest.mark.parametrize('stop_signal', [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=['ctrl-c', 'kill', 'closed-terminal'])
@@ -130,8 +131,7 @@ def test_stopping_the_base_station_latches_the_estop_at_once(stop_signal):
     publisher = node.create_publisher(Joy, '/joy', 1)
 
     def esp():
-        with fake.lock:
-            return fake.controller.state, fake.controller.pwm()
+        return fake.state()
 
     def publish(left_y=0.0, pressed=()):
         message = Joy()
@@ -171,7 +171,7 @@ def test_stopping_the_base_station_latches_the_estop_at_once(stop_signal):
                 process.kill()
         node.destroy_node()
         rclpy.shutdown()
-        fake.stop_event.set()
+        fake.close()
 
 
 def test_the_double_sigint_from_ros2_launch_still_shuts_down_cleanly():
@@ -181,7 +181,7 @@ def test_the_double_sigint_from_ros2_launch_still_shuts_down_cleanly():
     drive, teleop = start('drive_node', *link), start('base_teleop')
     try:
         started = time.monotonic()
-        while fake.decoder.good < 20 and time.monotonic() - started < 15.0:  # the drive node is sending commands
+        while fake.fakes['left'].decoder.good < 20 and time.monotonic() - started < 15.0:  # the drive node is sending commands
             time.sleep(0.05)
         time.sleep(1.0)  # and the teleop is up
         for process in (teleop, drive):
@@ -192,13 +192,12 @@ def test_the_double_sigint_from_ros2_launch_still_shuts_down_cleanly():
             assert process.wait(timeout=5) == 0, name
             output = process.stdout.read()
             assert 'Traceback' not in output, f'{name}:\n{output}'
-        with fake.lock:
-            assert fake.controller.state == fake_esp.ESTOP  # the final e-stop still went out
+        assert fake.state()[0] == fake_esp.ESTOP  # the final e-stop still went out, to both sides
     finally:
         for process in (drive, teleop):
             if process.poll() is None:
                 process.kill()
-        fake.stop_event.set()
+        fake.close()
 
 
 def test_the_sandbox_holds_as_many_nodes_as_the_autonomy_stack(ros_domain):

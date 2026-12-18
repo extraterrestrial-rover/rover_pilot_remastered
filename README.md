@@ -1,31 +1,38 @@
 # rover_pilot_remastered
 
-Safe drive control for the current rover: **one ESP32 driving four wheel motors**, a PS5 controller at the base station, ROS 2 Humble over the MikroTik link. It replaces the old `rover_pilot` drive path (`drive_node` + `ctrl.py` + the single-ESP32 firmware).
+Safe drive control for the current rover, a PS5 controller at the base station and ROS 2 Humble. It replaces the old `rover_pilot` drive path (`drive_node` + `ctrl.py` + the single-ESP32 firmware).
+
+**On this branch (`ethernet-udp`) the rover has no computer**: two ESP32s, one per side (two wheel motors each), sit on
+the rover's network switch with W5500 Ethernet modules, and the base station laptop drives them over the MikroTik
+radio. Everything ROS runs on the base station.
 
 ```text
-BASE STATION LAPTOP                                    ROVER LAPTOP (192.168.1.68)                     DRIVE ESP32
-PS5 ─▶ joy/joy_node ─/joy─▶ base_teleop ─┬─ /cmd_vel (20 Hz) ──────▶ drive_node ───link───▶ firmware ─▶ 4 motor drivers
-                                                      └─ /rover/estop (10 Hz) ──▶            DRIVE_COMMAND 50 Hz
-                                                                                             ◀── DRIVE_STATUS 10 Hz
+BASE STATION LAPTOP                                                          RADIO + ROVER SWITCH
+PS5 ─▶ joy_node ─/joy─▶ base_teleop ─┬─ /cmd_vel (20 Hz) ──────▶ drive_node ──UDP──┬─▶ left ESP32  ─▶ FL, RL motors
+                                      └─ /rover/estop (10 Hz) ──▶  DRIVE_COMMAND 50 Hz └─▶ right ESP32 ─▶ FR, RR motors
+                                                                   ◀── DRIVE_STATUS 10 Hz from each
 ```
 
 `/cmd_vel` is the standard ROS velocity topic (m/s, rad/s), so Nav2 can drive the rover through the same path later.
-The link between the rover laptop and the ESP32 depends on the branch (below); [LINK.md](LINK.md) describes this
-branch's.
+The link to the ESP32s depends on the branch (below); [LINK.md](LINK.md) describes this branch's: addresses, wiring,
+power and what happens when one side is lost.
 
 ## Branches
 
 | Branch | Link to the drive ESP32 | Firmware |
 |---|---|---|
 | `main` | the ESP32's USB port, serial at 115200 baud | 2.0.x |
-| `ethernet-udp` | a W5500 Ethernet module on the ESP32, UDP to a dedicated Ethernet port of the rover laptop (the ESP32 is still powered over USB) | 3.0.x |
+| `ethernet-udp` | **two** ESP32s (left and right side), each with a W5500 on the rover's switch, UDP over the radio from the base station; no rover computer; battery power through a 5 V buck after the kill switch | 3.1.x |
 
-Everything else is the same on both: the controls, the safety rules, `base_teleop`, `/cmd_vel`, the configuration.
+The controls, the safety rules, `base_teleop`, `/cmd_vel` and the configuration are the same on both. On `main` the
+drive node runs on the rover laptop (`rover.launch.py`); here it runs on the base station (`base_station.launch.py`
+starts it), with one more safety rule: when one ESP32 is lost or stops, the other is stopped too (LINK.md, "Safety with
+two ESP32s").
 
-**Switching.** Run `tools/install_hooks.sh` once in each clone (rover laptop, base station, your computer). From then
+**Switching.** Run `tools/install_hooks.sh` once in each clone (base station, your computer). From then
 on every `git switch main` / `git switch ethernet-udp`, and every `git pull`, rebuilds `ros2_ws` by itself and prints
 what the branch needs (LINK.md, "On this branch"). Then flash the matching firmware (Setup, step 1) and launch as
-usual. The base station's code is the same on both branches, so it never needs to switch.
+usual. On `ethernet-udp` the base station runs the drive node too, so it must be on this branch as well.
 
 **Changing code.** Anything that is not about the link goes on `main` first and is then merged into `ethernet-udp`
 (`git switch ethernet-udp && git merge main`). Link code lives in its own files (LINK.md, "Files"), so these merges
@@ -63,9 +70,9 @@ The e-stop starts **latched**. After launching, centre the sticks and press Opti
 | Circle pressed | E-stop latched at the base station, sent to the rover | next command (≤ 20 ms) | Options with sticks centred |
 | PS5 unplugged (USB) / `joy` node dies | `base_teleop` latches the e-stop | ≤ 0.6 s (0.5 s joystick timeout + one tick) | reconnect, Options with sticks centred |
 | `base_teleop` stopped with Ctrl-C | It sends a final e-stop before exiting | next command (≤ 20 ms) | restart, Options with sticks centred |
-| Base station laptop dies or **radio link lost** | E-stop heartbeat goes stale on the rover; `drive_node` sends the e-stop flag | about 0.5 s | link back, Options with sticks centred |
-| `drive_node` killed / crashes, rover laptop sleeps | No commands reach the ESP32; firmware timeout | ≤ 0.3 s | restart `drive_node`; the ESP32 waits for centred sticks |
-| Link cable unplugged (USB; Ethernet on `ethernet-udp`) | Same as above | ≤ 0.3 s | replug; the ESP32 waits for centred sticks |
+| Base station laptop dies or **radio link lost** | No commands reach the ESP32s; firmware timeout | ≤ 0.3 s | link back, Options with sticks centred |
+| `drive_node` killed / crashes, base station laptop sleeps | Same as above | ≤ 0.3 s | restart `drive_node`; the ESP32s wait for centred sticks |
+| **One** ESP32 lost (power, its cable, a reboot) or stopped | Its side stops; `drive_node` e-stops the other side | the other side about 0.5 s (LINK.md) | centre the sticks |
 | ESP32 resets or powers up | Motors off at boot | immediate | the ESP32 waits for centred sticks |
 | ESP32 firmware hangs | The loop watchdog resets it; motors off at boot | ≤ 1 s | the ESP32 waits for centred sticks |
 | Commands resume while a stick is pushed | The ESP32 stays stopped (`WAIT_NEUTRAL`) | — | centre the sticks |
@@ -73,7 +80,7 @@ The e-stop starts **latched**. After launching, centre the sticks and press Opti
 
 The rule behind "centred sticks": after any stop, the ESP32 will not move again until it has received an all-zero command. This prevents a lurch when the link comes back with a stick still pushed. The status LED shows the state: **solid** = driving, **fast blink** = e-stop, **slow blink** = waiting for commands or centred sticks.
 
-Kill-switch note: on the Windows/Ubuntu laptop the ESP32 is powered from the laptop's USB, so it stays on when the kill switch cuts the battery. Its motors lose power, but it keeps following commands. **Centre the sticks (or press Circle) before turning the kill switch back on**, or the wheels will resume whatever the stick says. On the Pi 4 / Jetson everything powers off together and the boot interlock covers it.
+Kill-switch note: on this branch the ESP32s are powered from the battery through a 5 V buck after the kill switch, so they power off with the motors and the boot interlock covers switching back on. (On `main`, powered from the laptop's USB, the ESP32 stays on: centre the sticks or press Circle before switching back on.)
 
 ## Layout
 
@@ -82,20 +89,20 @@ firmware/                      PlatformIO project for the drive ESP32 (DOIT ESP3
   include/config.h             pins, directions, timeout, speed calibration, slew rate
   lib/drive_core/              protocol + safety state machine (plain C++, unit-tested on the PC)
   src/main.cpp                 ESP32 glue: link, PWM, LED, watchdog
-  src/profiler.cpp             CPU, loop-time, heap and stack measurement (profiling build only: pio run -e profile)
+  src/profiler.cpp             CPU, loop-time, heap and stack measurement (profiling build only: pio run -e profile-left)
   test/test_native/            unit tests: pio test -e native
 ros2_ws/src/rover_pilot_remastered/   ROS 2 Humble package (Python)
   rover_pilot_remastered/      base_teleop, drive_node, fake_esp (simulator), protocol, kinematics, logic
-  config/drive.yaml            shared parameters (both machines)
+  config/drive.yaml            parameters of base_teleop and drive_node
   config/wheels/*.yaml         one file per wheel type
-  launch/                      base_station.launch.py, rover.launch.py
+  launch/                      base_station.launch.py (includes drive.launch.py)
   test/                        pytest (protocol, kinematics, e-stop logic, end-to-end, ROS integration)
 tools/gen_test_vectors.py      generates byte-exact test vectors shared by the C++ and Python tests
 tools/wheel_test.py            ROS-free wheel identification test for the bench
 tools/rehearsal.py             dress rehearsal of the bench test against the simulated ESP32 and PS5
 tools/profile.py               measures the ESP32's CPU load and memory under worst-case commands (profiling build)
 tools/install_hooks.sh         once per clone: rebuild ros2_ws after every branch switch and pull (tools/git-hooks/)
-LINK.md                        this branch's link: wiring, rover laptop setup, launch arguments, simulator, its files
+LINK.md                        this branch's link: addresses, wiring, two-ESP32 safety, launch arguments, simulator, its files
 ```
 
 ## Setup
@@ -106,27 +113,23 @@ With PlatformIO (VS Code extension or CLI), from `firmware/`:
 
 ```bash
 pio test -e native                          # optional: unit tests on your computer
-pio run -e esp32doit-devkit-v1 -t upload    # build and flash over USB
+pio run -e left -t upload                   # build and flash the LEFT side's ESP32 over USB
+pio run -e right -t upload                  # and the RIGHT side's (plug that board in instead)
 ```
 
-Settings are in `include/config.h`: pins and directions are copied from the old firmware, and the defaults are a 300 ms timeout, `MAX_WHEEL_RPM` 94.7, a 250 ms ramp to full speed and a 1 s loop watchdog. Which Arduino-ESP32 cores it builds on, and the link's own settings, are in LINK.md.
+Settings are in `include/config.h`: the side's address, pins and directions, and the defaults are a 300 ms timeout, `MAX_WHEEL_RPM` 94.7, a 250 ms ramp to full speed and a 1 s loop watchdog. Which Arduino-ESP32 cores it builds on, and the link's own settings, are in LINK.md.
 
-GPIO 12 (left-back direction) is an ESP32 **strapping pin**. If the board ever fails to boot with the motor drivers connected, move that signal to a free non-strapping GPIO and update `config.h`.
+Both boards use the same pins (LINK.md, "Wiring"); none of the motor pins is a strapping pin.
 
-### 2. Rover laptop (Ubuntu 22.04 + ROS 2 Humble)
+### 2. Rover
 
-```bash
-sudo apt install ros-humble-rmw-cyclonedds-cpp ros-humble-diagnostic-msgs python3-serial
-cp -r rover_pilot_remastered ~/   # or git clone
-cd ~/rover_pilot_remastered/ros2_ws && source /opt/ros/humble/setup.bash && colcon build --symlink-install
-```
-
-Then `cd ~/rover_pilot_remastered && tools/install_hooks.sh`, and set up the link to the ESP32 once: LINK.md, "Rover laptop".
+On this branch the rover has no computer: wire the two ESP32s, their W5500s and the radio to the switch, flash `-e left`
+and `-e right` (step 1), and check the addresses: LINK.md, "Addresses" and "Wiring".
 
 ### 3. Base station laptop (Ubuntu 22.04 + ROS 2 Humble)
 
 ```bash
-sudo apt install ros-humble-joy ros-humble-rmw-cyclonedds-cpp
+sudo apt install ros-humble-joy ros-humble-rmw-cyclonedds-cpp ros-humble-diagnostic-msgs
 # copy or clone the folder, then build the same package:
 cd ~/rover_pilot_remastered/ros2_ws && source /opt/ros/humble/setup.bash && colcon build --symlink-install
 ```
@@ -143,9 +146,9 @@ ros2 run joy joy_node &          # then: ros2 topic echo /joy
 
 Put them in `config/drive.yaml` (base_teleop section; `invert_*` if a direction is reversed), commit and push, then pull on the base station (with the hooks installed, the pull rebuilds; otherwise rebuild by hand).
 
-### 4. Every terminal on both machines
+### 4. Every terminal on the base station
 
-On the base station **and** the rover, once: a CycloneDDS config that keeps ROS data off multicast.
+On the base station, once: a CycloneDDS config that keeps ROS data off multicast. With no rover computer the drive needs no ROS traffic over the radio, but other ROS machines on the rover network (cameras, Nav2) still do.
 
 ```bash
 cat > ~/cyclonedds.xml <<'EOF'
@@ -167,7 +170,7 @@ without retries. Heartbeats then get lost, and large data (the ZED's point cloud
 find the other machine; all data goes unicast, and data between nodes on the same laptop never leaves it. Both launch
 files print a warning when this is missing.
 
-Then add to `~/.bashrc` on the base station **and** the rover (same values everywhere):
+Then add to `~/.bashrc` on the base station (and on any other ROS machine, with the same values):
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -183,18 +186,17 @@ Check the link: run `ros2 topic list` on one machine while a node runs on the ot
 
 ## Daily workflow
 
-1. Kill switch on; the rover laptop boots.
-2. Base station: `ros2 launch rover_pilot_remastered base_station.launch.py`
-3. `ssh` to the rover (192.168.1.68): `ros2 launch rover_pilot_remastered rover.launch.py`
-4. Centre both sticks and press **Options**. Drive.
-5. Stop with **Circle**; in an emergency, the kill switch.
+1. Kill switch on; the ESP32s boot (motors off).
+2. Base station: `ros2 launch rover_pilot_remastered base_station.launch.py` (the PS5, the teleop and the drive node)
+3. Centre both sticks and press **Options**. Drive.
+4. Stop with **Circle**; in an emergency, the kill switch.
 
 Launch arguments:
-- `wheels:=wheel_28cm` (default) or `wheels:=wheel_other`, on **both** machines;
-- the link's own arguments on the rover (LINK.md), for example to reach the ESP32 at another address;
+- `wheels:=wheel_28cm` (default) or `wheels:=wheel_other`;
+- the link's own arguments (LINK.md, "Launch arguments"), for example `left:=` / `right:=` to reach the ESP32s at other addresses;
 - `device_id:=1` at the base station if several controllers are connected.
 
-The rover log shows every state change (`stopped: e-stop`, `driving enabled`, `ESP32 state: DRIVING`). `ros2 topic echo /diagnostics` shows the ESP32 status, PWM per wheel and link counters.
+The drive node's log shows every state change (`stopped: e-stop`, `driving enabled`, `left ESP32 state: DRIVING`). `ros2 topic echo /diagnostics` shows each ESP32's status, PWM per wheel and link counters.
 
 ## First test on the bench (wheels off the ground!)
 
@@ -202,9 +204,9 @@ The rover log shows every state change (`stopped: e-stop`, `driving enabled`, `E
    ```bash
    python3 ~/rover_pilot_remastered/tools/wheel_test.py
    ```
-   It reaches the ESP32 at this branch's address (LINK.md) and sends neutral until the ESP32 is ready (opening a USB port may reset it), then spins FL, FR, RL and RR forward one at a time, then all forward, then a right turn in place. Each line shows the firmware version: it must be **this branch's** (LINK.md, "On this branch"), otherwise the right firmware is not flashed. Check that each named wheel turns **forward**. If one is wrong, fix its entry (pins or `forward_level`) in `firmware/include/config.h` and reflash.
+   Run it on the base station. It reaches both ESP32s at this branch's addresses (LINK.md) and sends neutral until both are ready, then spins FL, FR, RL and RR forward one at a time, then all forward, then a right turn in place. Each line shows both firmware versions: they must be **this branch's** (LINK.md, "On this branch"). Check that each named wheel turns **forward**. If one turns backward, flip its `forward_level` in `firmware/include/config.h` (front or rear, for that side) and reflash that board.
 
-   **Expect left and right to be swapped.** The pin names in `config.h` come from the old firmware, whose "left turn" drove the `leftFront`/`leftBack` pins forward. If the old rover really turned left that way, those pins drive the **right** wheels. If "FL forward only" spins the front-right wheel, swap the left and right entries in `kDriveMotors` (FL↔FR, RL↔RR) and reflash, rather than using `swap_sides`, so FL/FR/RL/RR mean the same everywhere.
+   If "FL forward only" spins a right-side wheel, the boards are swapped: flash `-e left` on the board that is on the left, and `-e right` on the other, rather than using `swap_sides`, so FL/FR/RL/RR mean the same everywhere. If FL and RL are swapped with each other, swap the front and rear motor drivers' wires on that board.
 2. **Joystick:**
    - Left stick up = forward.
    - Right stick right = rover turns **right**. If it turns left while forward is correct, set `swap_sides: true` in `config/drive.yaml` (left/right motors wired the other way round). Don't invert the joystick axis: `/cmd_vel` must stay correct for Nav2.
@@ -214,14 +216,14 @@ The rover log shows every state change (`stopped: e-stop`, `driving enabled`, `E
    - pressing Options with a stick pushed (must be refused);
    - unplugging the PS5;
    - `Ctrl-C` on the base station launch;
-   - `Ctrl-C` on the rover launch;
-   - unplugging the link cable (USB, or the Ethernet cable on `ethernet-udp`);
-   - pressing the ESP32's EN (reset) button while a stick is pushed (must not move until centred).
+   - unplugging the radio's cable;
+   - unplugging **one** ESP32's Ethernet cable at the switch (both sides must stop; LINK.md, "Bench checks");
+   - pressing one ESP32's EN (reset) button while a stick is pushed (both sides stop; nothing moves until centred).
 4. Watch `/diagnostics`: `esp_rx_bad` should stay at 0.
 
 ## Configuration
 
-`config/drive.yaml` (both machines) and `config/wheels/*.yaml`. Use decimal points for numbers: ROS 2 parameters are typed. After editing, rebuild (`colcon build --symlink-install`) on that machine and relaunch.
+`config/drive.yaml` and `config/wheels/*.yaml`. Use decimal points for numbers: ROS 2 parameters are typed. After editing, rebuild (`colcon build --symlink-install`) on that machine and relaunch.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -232,7 +234,8 @@ The rover log shows every state change (`stopped: e-stop`, `driving enabled`, `E
 | `max_linear_speed` / `max_angular_speed` | auto | Full-stick speed; auto = rover top speed / spin in place at full PWM |
 | `deadzone`, `slow_scale` | 0.08, 0.35 | Stick deadzone; slow-mode factor |
 | `estop_button`, `release_button`, `slow_button` | 3, 1, 4 | Circle, Options, L1, as `joy_node` numbers this PS5 |
-| `cmd_timeout_s` / `estop_timeout_s` | 0.3 / 0.5 | Rover side: stale `/cmd_vel` → zero; stale e-stop heartbeat → e-stop |
+| `cmd_timeout_s` / `estop_timeout_s` | 0.3 / 0.5 | Drive node: stale `/cmd_vel` → zero; stale e-stop heartbeat → e-stop |
+| `side_lost_s` | 0.5 | Drive node: one ESP32's status missing this long → e-stop to both sides |
 | `require_estop_heartbeat` | true | Set false only for autonomous runs that must continue without the base station link |
 | `swap_sides` | false | Swap left and right (wiring fix) |
 | link settings | | LINK.md, "Launch arguments" |
@@ -241,8 +244,8 @@ The rover log shows every state change (`stopped: e-stop`, `driving enabled`, `E
 
 ## Testing without hardware
 
-The simulated ESP32 (`fake_esp`) runs on this branch's link; LINK.md, "Simulator", shows how to start it and point the
-rover launch at it, then `ros2 launch rover_pilot_remastered base_station.launch.py` as usual.
+The simulated ESP32s (`fake_esp`) run on this branch's link; LINK.md, "Simulator", shows how to start them and point
+the base station launch at them.
 
 ```bash
 # Dress rehearsal of the whole bench test: real launch files, simulated ESP32 and PS5, every stop timed (about 1 min)
@@ -262,7 +265,7 @@ another node is already in that domain, also one on another computer. A rover th
 
 ## Measuring CPU and memory
 
-The profiling build is the same firmware plus a measurement module (`src/profiler.cpp`) that reports once a second in a `PROFILE` packet. The normal build (`esp32doit-devkit-v1`) compiles none of it, so its machine code is unchanged.
+The profiling build is the same firmware plus a measurement module (`src/profiler.cpp`) that reports once a second in a `PROFILE` packet. The normal builds (`left`, `right`) compile none of it, so its machine code is unchanged.
 
 - **CPU load per core**: FreeRTOS counts how long each core's idle task runs; load = 1 − idle time / elapsed time, per 100 ms window. It counts everything the chip does (this firmware, the serial and PWM drivers, the watchdog, task switches), not only the drive code. **Peak** is the busiest 100 ms window. The firmware runs on core 1; core 0 runs only system tasks.
 - **Loop passes**: how long each pass of `loop()` is busy, from its start to `delay(1)`. A pass starts every 1000 µs, so the longest pass shows the headroom.
@@ -270,16 +273,16 @@ The profiling build is the same firmware plus a measurement module (`src/profile
 - **The profiler's own time**, so it can be subtracted: the normal firmware is that much lighter.
 - **GPIO 21** is high while `loop()` is busy, for a logic analyser or scope (`-DPROFILE_MARKER_PIN=-1` turns it off).
 
-Wheels off the ground, `drive_node` stopped (only one program may talk to the ESP32):
+Wheels off the ground, `drive_node` stopped (only one program may talk to the ESP32s). One board at a time:
 
 ```bash
-cd firmware && pio run -e profile -t upload                    # 1. flash the profiling build
-python3 tools/profile.py                                        # 2. 120 s of worst-case load, one line a second, then a summary
-python3 tools/profile.py --load idle                            #    neutral commands only, for comparison
-cd firmware && pio run -e esp32doit-devkit-v1 -t upload         # 3. flash the normal firmware back
+cd firmware && pio run -e profile-left -t upload               # 1. flash the profiling build (or profile-right)
+python3 tools/profile.py --side left                            # 2. 120 s of worst-case load, one line a second, then a summary
+python3 tools/profile.py --side left --load idle                #    neutral commands only, for comparison
+cd firmware && pio run -e left -t upload                        # 3. flash the normal firmware back
 ```
 
-The worst-case load is what `drive_node` sends (`DRIVE_COMMAND` at 50 Hz) with wheel targets that change on every command (`--percent`, default 30 % of full speed), so the ramp works on all four wheels on every control tick; plus 3 back-to-back commands every 2 s and garbage bytes every 5 s (the decoder's error path). `--seconds` sets the length. The summary ends with the reminder to flash the normal firmware back; `tools/wheel_test.py` then shows this branch's normal firmware version. Flash and static RAM use come from the normal build's `pio run -e esp32doit-devkit-v1` output.
+The worst-case load is what `drive_node` sends (`DRIVE_COMMAND` at 50 Hz) with wheel targets that change on every command (`--percent`, default 30 % of full speed), so the ramp works on every wheel on every control tick; plus 3 back-to-back commands every 2 s and garbage bytes every 5 s (the decoder's error path). `--seconds` sets the length. The summary ends with the reminder to flash the normal firmware back; `tools/wheel_test.py` then shows this branch's normal firmware version. Flash and static RAM use come from the normal build's `pio run -e left` output.
 
 ## Protocol
 

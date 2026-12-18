@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Measure the drive ESP32's CPU load, loop time, heap and stack. Needs the PROFILING firmware. WHEELS OFF THE GROUND.
+"""Measure one drive ESP32's CPU load, loop time, heap and stack. Needs the PROFILING firmware. WHEELS OFF THE GROUND.
 
-    cd firmware && pio run -e profile -t upload                   # 1. flash the profiling build
-    python3 tools/profile.py                                        # 2. 120 s of worst-case load, then a summary
-    python3 tools/profile.py --load idle                            #    neutral commands only, for comparison
-    cd firmware && pio run -e esp32doit-devkit-v1 -t upload        # 3. flash the normal firmware back (fw 2.0.2)
+    cd firmware && pio run -e profile-left -t upload              # 1. flash the profiling build (one side)
+    python3 tools/profile.py --side left                            # 2. 120 s of worst-case load, then a summary
+    python3 tools/profile.py --side left --load idle                #    neutral commands only, for comparison
+    cd firmware && pio run -e left -t upload                        # 3. flash the normal firmware back
 
-Stop drive_node first: only one program may use the PC's UDP port. Needs only the Python standard library.
+Run it on the base station laptop. Stop drive_node first: only one program may use the laptop's UDP ports. Needs only the Python standard library.
 
 The "worst" load sends what drive_node sends (DRIVE_COMMAND at 50 Hz) but with wheel targets that change on every
 command, so the ramp works on all four wheels on every control tick; plus a burst of 3 back-to-back commands every 2 s
@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ros2_ws' / 'src' / 'rover_pilot_remastered'))
 from rover_pilot_remastered import protocol  # noqa: E402
-from rover_pilot_remastered.udp_link import UdpLink  # noqa: E402
+from rover_pilot_remastered.udp_link import DEFAULT_LEFT, DEFAULT_RIGHT, UdpLink  # noqa: E402
 
 TYPE_PROFILE = 0x05  # firmware/src/profiler.h kTypeProfile
 _PROFILE = struct.Struct('<B8HIIHHIIIHHI')  # layout in firmware/src/profiler.cpp build_report()
@@ -45,21 +45,25 @@ def parse_profile(payload: bytes) -> dict | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--master', default='192.168.77.2', help="the ESP32's address (default: LINK.md's)")
-    parser.add_argument('--port', type=int, default=47700, help="the ESP32's UDP port")
-    parser.add_argument('--local-port', type=int, default=47701, help="this PC's UDP port (the ESP32 sends status to it)")
-    parser.add_argument('--interface', default='', help='the PC port the ESP32 is plugged into: send only through it (Linux)')
+    parser.add_argument('--side', choices=('left', 'right'), default='left', help='which ESP32 to measure')
+    parser.add_argument('--master', default='', help="that ESP32's address (default: LINK.md's for the side)")
+    parser.add_argument('--port', type=int, default=DEFAULT_LEFT[1], help="the ESP32's UDP port")
+    parser.add_argument('--local-port', type=int, default=0,
+                        help="this laptop's port for its status (default: 47701 left, 47702 right)")
+    parser.add_argument('--interface', default='', help="this laptop's port to the radio: send only through it (Linux)")
     parser.add_argument('--seconds', type=float, default=120.0, help='length of the measurement')
     parser.add_argument('--load', choices=('worst', 'idle'), default='worst', help='worst: changing targets, bursts, '
                         'garbage bytes; idle: neutral commands only')
     parser.add_argument('--percent', type=float, default=30.0, help='wheel speed swing for --load worst, %% of full speed')
     args = parser.parse_args()
+    args.master = args.master or (DEFAULT_LEFT if args.side == 'left' else DEFAULT_RIGHT)[0]
+    args.local_port = args.local_port or (47701 if args.side == 'left' else 47702)
 
     link = UdpLink(args.master, args.port, args.local_port, args.interface)
     try:
         link.open()
     except OSError as error:
-        print(f'cannot open UDP port {args.local_port}: {error} (stop drive_node or the CAN bridge first: only one may use it)')
+        print(f'cannot open UDP port {args.local_port}: {error} (stop drive_node first: only one program may use it)')
         return 1
     seq = 0
     status, reports = None, []
@@ -95,8 +99,8 @@ def main() -> int:
             receive(show=False)
             time.sleep(0.02)
         if not reports:
-            print('No PROFILE reports: this is not the profiling firmware (cd firmware && pio run -e profile -t upload), '
-                  f'or nothing answers at {args.master}:{args.port} (cable, the PC port\'s address: LINK.md).')
+            print(f'No PROFILE reports: this is not the profiling firmware (cd firmware && pio run -e profile-{args.side} -t upload), '
+                  f'or nothing answers at {args.master}:{args.port} (its power, the radio link, the base station\'s address: LINK.md).')
             return 1
         if not (status and status.state_name == 'DRIVING'):
             print(f'The ESP32 did not reach DRIVING (state {status.state_name if status else "unknown"}).')
@@ -155,7 +159,7 @@ Summary over {len(reports)} s of '{args.load}' load ({last['window_ms']} ms wind
                                     longest {longest} us (since boot {last['busy_max_ever_us']} us; the loop period is 1000 us)
   heap                              {last['heap']} B free now, lowest ever {last['heap_min']} B
   loop task stack                   {stack_used} of {last['stack_size']} B ever used ({stack_used / last['stack_size'] * 100:.0f} %)
-Flash the normal firmware back: cd firmware && pio run -e esp32doit-devkit-v1 -t upload""")
+Flash the normal firmware back: cd firmware && pio run -e {args.side} -t upload""")
     return 0
 
 

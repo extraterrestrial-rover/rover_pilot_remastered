@@ -1,14 +1,16 @@
-"""Simulated drive ESP32 for bench tests without hardware.
+"""Simulated drive ESP32s for bench tests without hardware.
 
 It speaks the real protocol over UDP, like the Ethernet firmware (LINK.md), and mirrors the firmware's safety state
 machine (firmware/lib/drive_core): neutral command required after boot / timeout / e-stop, 300 ms command timeout,
-open-loop rpm -> PWM, DRIVE_STATUS at 10 Hz. It accepts datagrams only from the PC's address, as the firmware does.
+open-loop rpm -> PWM, DRIVE_STATUS at 10 Hz. It accepts datagrams only from the base station's address, as the
+firmware does. With a side ('left' or 'right') it drives only that side's wheels and reports PWM 0 for the others,
+as each of the rover's two ESP32s does.
 One thing it leaves out: the firmware restarts itself 2 s after commands stop (its link watchdog, for a W5500 that
 dropped out) and is then in BOOT, where this simulator stays in NO_COMMAND. Both mean: motors off until a neutral
 command.
 
-    ros2 run rover_pilot_remastered fake_esp                        # 127.0.0.1:47700, status to 127.0.0.1:47701
-    ros2 launch rover_pilot_remastered rover.launch.py master:=127.0.0.1
+    ros2 run rover_pilot_remastered fake_esp                        # both sides: left 127.0.0.1, right 127.0.0.2
+    ros2 launch rover_pilot_remastered base_station.launch.py left:=127.0.0.1 right:=127.0.0.2
 
 Simulator wraps it for tests and tools/rehearsal.py: the same calls on every branch, whatever the link is (LINK.md).
 """
@@ -24,14 +26,18 @@ import time
 from rover_pilot_remastered import protocol
 
 BOOT, NO_COMMAND, ESTOP, WAIT_NEUTRAL, DRIVING = 0, 1, 2, 3, 4
-FIRMWARE_VERSION = (3, 0, 1)  # firmware/include/config.h FIRMWARE_VERSION_*: the version this simulator mirrors
+FIRMWARE_VERSION = (3, 1, 0)  # firmware/include/config.h FIRMWARE_VERSION_*: the version this simulator mirrors
+
+
+SIDE_WHEELS = {'left': (0, 2), 'right': (1, 3), None: (0, 1, 2, 3)}  # FL RL / FR RR / all four
 
 
 class FakeController:
     """Python twin of drive::DriveController (no slew limit)."""
 
-    def __init__(self, max_wheel_rpm: float = 94.7, command_timeout_ms: int = 300) -> None:
+    def __init__(self, max_wheel_rpm: float = 94.7, command_timeout_ms: int = 300, side: str | None = None) -> None:
         self.max_wheel_rpm = max_wheel_rpm
+        self.side = side
         self.command_timeout_ms = command_timeout_ms
         self.state = BOOT
         self.targets = [0.0, 0.0, 0.0, 0.0]
@@ -58,15 +64,18 @@ class FakeController:
     def pwm(self) -> tuple[int, int, int, int]:
         if self.state != DRIVING:
             return (0, 0, 0, 0)
-        return tuple(max(-255, min(255, round(target / self.max_wheel_rpm * 255))) for target in self.targets)  # type: ignore[return-value]
+        wheels = SIDE_WHEELS[self.side]
+        return tuple(max(-255, min(255, round(target / self.max_wheel_rpm * 255))) if wheel in wheels else 0  # type: ignore[return-value]
+                     for wheel, target in enumerate(self.targets))
 
 
 class FakeEsp:
     """Runs a FakeController on a UDP socket: commands from `pc` only, DRIVE_STATUS to `pc` at 10 Hz."""
 
-    def __init__(self, sock: socket.socket, pc: tuple[str, int], max_wheel_rpm: float = 94.7, verbose: bool = False) -> None:
+    def __init__(self, sock: socket.socket, pc: tuple[str, int], max_wheel_rpm: float = 94.7, verbose: bool = False,
+                 side: str | None = None) -> None:
         self.sock, self.pc = sock, pc
-        self.controller = FakeController(max_wheel_rpm)
+        self.controller = FakeController(max_wheel_rpm, side=side)
         self.decoder = protocol.PacketDecoder()
         self.foreign = self.tails = 0
         self.connected = True  # False: the Ethernet cable is out (the ESP32 keeps running on its USB power)
@@ -96,7 +105,7 @@ class FakeEsp:
                 self._send_status()
             report = (state, pwm)
             if self.verbose and report != last_report:
-                print(f'{protocol.STATE_NAMES[state]:<12} PWM FL {pwm[0]:4} FR {pwm[1]:4} RL {pwm[2]:4} RR {pwm[3]:4}', flush=True)
+                print(f'{self.controller.side or "":<5} {protocol.STATE_NAMES[state]:<12} PWM FL {pwm[0]:4} FR {pwm[1]:4} RL {pwm[2]:4} RR {pwm[3]:4}', flush=True)
                 last_report = report
 
     def _receive(self) -> None:
@@ -153,85 +162,125 @@ def start_in_background(max_wheel_rpm: float = 94.7, pc: tuple[str, int] = ('127
 
 
 class Simulator:
-    """The simulated ESP32 on this branch's link (here UDP on 127.0.0.1:47700, status to port 47701, the addresses of
-    LINK.md moved to the loopback), for tests and tools/rehearsal.py.
-
+    """The rover's two simulated ESP32s on this branch's link, for tests and tools/rehearsal.py: the left one on
+    127.0.0.1 and the right one on 127.0.0.2, both on port 47700, sending status to the base station (127.0.0.1) on
+    ports 47701 and 47702, the addresses of LINK.md moved to the loopback.
     The other branch has a Simulator with the same methods, so the rehearsal does not depend on the link.
     """
 
-    def __init__(self, host: str = '127.0.0.1', port: int = 47700, pc: tuple[str, int] = ('127.0.0.1', 47701)) -> None:
-        self.host, self.port, self.pc = host, port, pc
-        self.fake: FakeEsp | None = None
-        self._start()
+    HOSTS = {'left': '127.0.0.1', 'right': '127.0.0.2'}
+
+    def __init__(self, port: int = 47700, pc_ports: tuple[int, int] = (47701, 47702), pc_host: str = '127.0.0.1') -> None:
+        self.port, self.pc_host = port, pc_host
+        self.pc_ports = dict(zip(('left', 'right'), pc_ports))
+        self.fakes: dict[str, FakeEsp] = {}
+        self._threads: dict[str, threading.Thread] = {}
+        for side in ('left', 'right'):
+            self._start(side)
 
     @property
     def launch_arguments(self) -> list[str]:
-        """What rover.launch.py needs to reach this ESP32."""
-        return [f'master:={self.host}']
+        """What the drive launch needs to reach these ESP32s."""
+        return [f'left:={self.HOSTS["left"]}', f'right:={self.HOSTS["right"]}']
+
+    @property
+    def node_parameters(self) -> list[str]:
+        """The drive_node --ros-args that reach them (ports included)."""
+        return ['-p', f'left_host:={self.HOSTS["left"]}', '-p', f'right_host:={self.HOSTS["right"]}',
+                '-p', f'master_port:={self.port}', '-p', f'left_local_port:={self.pc_ports["left"]}',
+                '-p', f'right_local_port:={self.pc_ports["right"]}']
 
     @property
     def tool_arguments(self) -> list[str]:
-        """What tools/wheel_test.py and tools/profile.py need to reach it."""
-        return ['--master', self.host, '--port', str(self.port), '--local-port', str(self.pc[1])]
+        """What tools/wheel_test.py needs to reach them."""
+        return ['--left', self.HOSTS['left'], '--right', self.HOSTS['right'], '--port', str(self.port),
+                '--left-local-port', str(self.pc_ports['left']), '--right-local-port', str(self.pc_ports['right'])]
+
+    def side_state(self, side: str) -> tuple[int, tuple[int, int, int, int]] | None:
+        fake = self.fakes.get(side)
+        if fake is None:
+            return None
+        with fake.lock:
+            return fake.controller.state, fake.controller.pwm()
 
     def state(self) -> tuple[int, tuple[int, int, int, int]] | None:
-        """(state, PWM per wheel) as the ESP32 has it now; it keeps running while the cable is out."""
-        if self.fake is None:
+        """(state, PWM per wheel) of the whole rover: each wheel's PWM from its side's ESP32, and the state both share,
+        or else the one that is not DRIVING (left first). They keep running while their link is out."""
+        left, right = self.side_state('left'), self.side_state('right')
+        if left is None or right is None:
             return None
-        with self.fake.lock:
-            return self.fake.controller.state, self.fake.controller.pwm()
+        if left[0] == right[0] or left[0] != DRIVING:
+            state = left[0]
+        else:
+            state = right[0]
+        return state, (left[1][0], right[1][1], left[1][2], right[1][3])
 
-    def reset(self) -> None:
-        """The EN button: the ESP32 reboots, the cable stays."""
-        if self.fake is not None:
-            with self.fake.lock:
-                self.fake.controller = FakeController(self.fake.controller.max_wheel_rpm)
+    def _sides(self, side: str | None) -> list[FakeEsp]:
+        return [fake for name, fake in self.fakes.items() if side in (None, name)]
 
-    def unplug(self) -> None:
-        """The Ethernet cable is pulled: nothing gets through; the ESP32 stays on (USB power) and times out."""
-        if self.fake is not None:
-            self.fake.connected = False
+    def reset(self, side: str | None = None) -> None:
+        """The EN button (of one side, or both): the ESP32 reboots, the cable stays."""
+        for fake in self._sides(side):
+            with fake.lock:
+                fake.controller = FakeController(fake.controller.max_wheel_rpm, side=fake.controller.side)
 
-    def plug(self) -> None:
-        """The cable is back; the ESP32 still waits for a neutral command after its timeout."""
-        if self.fake is not None:
-            self.fake.connected = True
+    def unplug(self, side: str | None = None) -> None:
+        """The link is cut (an ESP32's cable, or the radio for both): nothing gets through; the ESP32 times out."""
+        for fake in self._sides(side):
+            fake.connected = False
+
+    def plug(self, side: str | None = None) -> None:
+        """The link is back; the ESP32 still waits for a neutral command after its timeout."""
+        for fake in self._sides(side):
+            fake.connected = True
 
     def close(self) -> None:
-        if self.fake is None:
-            return
-        self.fake.stop_event.set()
-        self._thread.join(2)
-        self.fake.sock.close()
-        self.fake = None
+        for side, fake in list(self.fakes.items()):
+            fake.stop_event.set()
+            self._threads[side].join(2)
+            fake.sock.close()
+        self.fakes.clear()
 
-    def _start(self) -> None:
-        self.fake = FakeEsp(open_socket(self.host, self.port), self.pc)
-        self._thread = threading.Thread(target=self.fake.run, name='fake-esp', daemon=True)
-        self._thread.start()
+    def _start(self, side: str) -> None:
+        fake = FakeEsp(open_socket(self.HOSTS[side], self.port), (self.pc_host, self.pc_ports[side]), side=side)
+        self.fakes[side] = fake
+        self._threads[side] = threading.Thread(target=fake.run, name=f'fake-esp-{side}', daemon=True)
+        self._threads[side].start()
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Simulated drive ESP32 on UDP.')
-    parser.add_argument('--host', default='127.0.0.1', help="the simulated ESP32's address")
-    parser.add_argument('--port', type=int, default=47700, help="the simulated ESP32's UDP port")
-    parser.add_argument('--pc-host', default='127.0.0.1', help='the only address it takes commands from, and sends status to')
-    parser.add_argument('--pc-port', type=int, default=47701)
+    parser = argparse.ArgumentParser(description='The two simulated drive ESP32s (left and right) on UDP.')
+    parser.add_argument('--left-host', default=Simulator.HOSTS['left'], help="the left ESP32's address")
+    parser.add_argument('--right-host', default=Simulator.HOSTS['right'], help="the right ESP32's address")
+    parser.add_argument('--port', type=int, default=47700, help="both ESP32s' UDP port")
+    parser.add_argument('--pc-host', default='127.0.0.1', help='the only address they take commands from, and send status to')
+    parser.add_argument('--left-pc-port', type=int, default=47701)
+    parser.add_argument('--right-pc-port', type=int, default=47702)
     parser.add_argument('--max-wheel-rpm', type=float, default=94.7)
     args = parser.parse_args(argv)
+    sides = {'left': (args.left_host, args.left_pc_port), 'right': (args.right_host, args.right_pc_port)}
+    fakes = []
     try:
-        sock = open_socket(args.host, args.port)
-    except OSError as error:
-        print(f'cannot bind {args.host}:{args.port}: {error}', file=sys.stderr)
-        return 1
-    print(f'fake drive ESP32 on udp {args.host}:{args.port}, status to {args.pc_host}:{args.pc_port} (Ctrl-C to stop)', flush=True)
-    fake = FakeEsp(sock, (args.pc_host, args.pc_port), args.max_wheel_rpm, verbose=True)
-    try:
-        fake.run()
+        for side, (host, pc_port) in sides.items():
+            try:
+                sock = open_socket(host, args.port)
+            except OSError as error:
+                print(f'cannot bind {host}:{args.port}: {error}', file=sys.stderr)
+                return 1
+            fakes.append(FakeEsp(sock, (args.pc_host, pc_port), args.max_wheel_rpm, verbose=True, side=side))
+            print(f'fake {side} drive ESP32 on udp {host}:{args.port}, status to {args.pc_host}:{pc_port}', flush=True)
+        print('Ctrl-C to stop', flush=True)
+        threads = [threading.Thread(target=fake.run, daemon=True) for fake in fakes]
+        for thread in threads:
+            thread.start()
+        while all(thread.is_alive() for thread in threads):
+            time.sleep(0.2)
     except KeyboardInterrupt:
         pass
     finally:
-        sock.close()
+        for fake in fakes:
+            fake.stop_event.set()
+            fake.sock.close()
     return 0
 
 

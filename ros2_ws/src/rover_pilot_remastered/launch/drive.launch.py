@@ -1,6 +1,9 @@
-"""Rover: /cmd_vel + e-stop heartbeat -> drive ESP32.
+"""Base station: /cmd_vel + e-stop heartbeat -> the rover's two drive ESP32s over the radio.
 
-    ros2 launch rover_pilot_remastered rover.launch.py [wheels:=wheel_28cm] [master:=192.168.77.2] [interface:=enx...]
+base_station.launch.py includes this; launch it alone to restart the drive node without the joystick side.
+
+    ros2 launch rover_pilot_remastered drive.launch.py [wheels:=wheel_28cm] [left:=192.168.1.71] [right:=192.168.1.72]
+                                                       [interface:=<the base station's port to the radio>]
 """
 import os
 from pathlib import Path
@@ -20,10 +23,12 @@ def generate_launch_description():
     problem = multicast_problem(os.environ)
     return LaunchDescription([LogInfo(msg=f'WARNING: {problem}')] * bool(problem) + [
         DeclareLaunchArgument('wheels', default_value='wheel_28cm', description='wheel profile in config/wheels'),
-        DeclareLaunchArgument('master', default_value='192.168.77.2', description="drive ESP32's address (LINK.md)"),
+        DeclareLaunchArgument('left', default_value='192.168.1.71', description="left drive ESP32's address (LINK.md)"),
+        DeclareLaunchArgument('right', default_value='192.168.1.72', description="right drive ESP32's address (LINK.md)"),
         DeclareLaunchArgument('interface', default_value='',
-                              description='the PC port the ESP32 is plugged into: send only through it (Linux)'),
+                              description="the base station's port to the radio: send only through it (Linux)"),
         Node(package='rover_pilot_remastered', executable='drive_node', name='drive_node', output='screen',
              parameters=[str(share / 'config' / 'drive.yaml'), wheels,
-                         {'master_host': LaunchConfiguration('master'), 'interface': LaunchConfiguration('interface')}]),
+                         {'left_host': LaunchConfiguration('left'), 'right_host': LaunchConfiguration('right'),
+                          'interface': LaunchConfiguration('interface')}]),
     ])

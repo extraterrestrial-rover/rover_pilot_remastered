@@ -1,12 +1,17 @@
-// Rover drive firmware: one ESP32 driving four wheel motors from DRIVE_COMMAND packets sent by the onboard PC.
-// Ethernet edition (branch ethernet-udp): the packets arrive in UDP datagrams through a W5500 (src/net_link, LINK.md).
+// Rover drive firmware: one of two ESP32s, each driving one side of the rover (DRIVE_SIDE: its front and rear wheel)
+// from DRIVE_COMMAND packets sent by the base station laptop over the radio. Ethernet edition (branch ethernet-udp):
+// the packets arrive in UDP datagrams through a W5500 on the rover's network switch (src/net_link, LINK.md).
+//
+// Both ESP32s receive the same DRIVE_COMMAND with all four wheel targets (FL, FR, RL, RR); each applies its own
+// side's two and reports PWM 0 for the other side's wheels. The base station watches both and stops both when one
+// of them goes quiet or stops driving (drive_logic.SideGuard), so one side cannot keep driving alone for long.
 //
 // Safety behaviour (implemented and unit-tested in lib/drive_core):
 //  - motors are off after power-up until a neutral (all-zero) command arrives;
 //  - no valid command for COMMAND_TIMEOUT_MS -> motors off, and a neutral command is needed again;
 //  - e-stop flag -> motors off and latched until commands without the flag arrive, starting with a neutral one;
 //  - garbled, partial or corrupted input is discarded (COBS + CRC framing), never interpreted as a speed, and only the
-//    onboard PC's address may send commands (lib/udp_frames);
+//    base station's address may send commands (lib/udp_frames);
 //  - the network never blocks the loop: with the cable out, the command timeout stops the motors as for any lost link;
 //  - once commands have been heard, LINK_RESTART_SILENCE_MS without one restarts the ESP32, so a W5500 that dropped
 //    out is initialised again (lib/udp_frames/src/link_watchdog.h). It boots with the motors off, as always.
@@ -16,6 +21,9 @@
 
 #include "config.h"
 #include "drive_core.h"
+#if DRIVE_ENCODERS
+#include "encoders.h"
+#endif
 #include "link_watchdog.h"
 #include "net_link.h"
 #include "udp_frames.h"
@@ -27,15 +35,41 @@ namespace {
 
 const drive::ControllerConfig kControllerConfig = {MAX_WHEEL_RPM, COMMAND_TIMEOUT_MS, SLEW_PWM_PER_S};
 
-const uint8_t kPcIp[4] = {PC_IP_OCTETS};
+const uint8_t kBaseIp[4] = {BASE_IP_OCTETS};
+
+// This side's wheels in the command's order FL, FR, RL, RR.
+#if DRIVE_SIDE == DRIVE_SIDE_LEFT
+constexpr int kFrontWheel = 0;  // FL
+constexpr int kRearWheel = 2;   // RL
+#else
+constexpr int kFrontWheel = 1;  // FR
+constexpr int kRearWheel = 3;   // RR
+#endif
 
 drive::DriveController controller(kControllerConfig);
-udp::DatagramReceiver receiver(kPcIp);
+udp::DatagramReceiver receiver(kBaseIp);
 udp::LinkWatchdog link_watchdog(LINK_RESTART_SILENCE_MS);
 uint8_t tx_seq = 0;
 uint32_t last_control_ms = 0;
 uint32_t last_status_ms = 0;
 uint8_t reset_reason = 0;
+
+#if DRIVE_ENCODERS
+pcnt_unit_handle_t front_encoder;
+pcnt_unit_handle_t rear_encoder;
+
+void print_encoders() {
+  int front, rear;
+  if (pcnt_unit_get_count(front_encoder, &front) != ESP_OK ||
+      pcnt_unit_get_count(rear_encoder, &rear) != ESP_OK) return;
+  // Skip a sample if UART0 is busy so the drive loop never waits for serial output.
+  char line[80];
+  const int length = snprintf(line, sizeof(line), DRIVE_SIDE_NAME " ticks front=%d rear=%d\n", front, rear);
+  if (length > 0 && length < static_cast<int>(sizeof(line)) && Serial.availableForWrite() >= length) {
+    Serial.write(reinterpret_cast<const uint8_t*>(line), length);
+  }
+}
+#endif
 
 void setup_motor(const MotorPins& motor) {
   pinMode(motor.dir_pin, OUTPUT);
@@ -51,10 +85,10 @@ void drive_motor(const MotorPins& motor, int16_t pwm) {
 }
 
 void apply_outputs() {
-  for (int wheel = 0; wheel < drive::kWheels; wheel++) drive_motor(kDriveMotors[wheel], controller.pwm(wheel));
-#if DRIVE_MIDDLE_WHEELS
-  drive_motor(kMiddleMotors[0], (controller.pwm(0) + controller.pwm(2)) / 2);
-  drive_motor(kMiddleMotors[1], (controller.pwm(1) + controller.pwm(3)) / 2);
+  drive_motor(kFrontMotor, controller.pwm(kFrontWheel));
+  drive_motor(kRearMotor, controller.pwm(kRearWheel));
+#if DRIVE_MIDDLE_WHEEL
+  drive_motor(kMiddleMotor, (controller.pwm(kFrontWheel) + controller.pwm(kRearWheel)) / 2);
 #endif
 }
 
@@ -73,7 +107,9 @@ void send_status(uint32_t now_ms) {
   status.state = controller.state();
   const uint32_t age = controller.command_age_ms(now_ms);
   status.command_age_ms = age > 0xFFFF ? 0xFFFF : static_cast<uint16_t>(age);
-  for (int wheel = 0; wheel < drive::kWheels; wheel++) status.pwm[wheel] = controller.pwm(wheel);
+  for (int wheel = 0; wheel < drive::kWheels; wheel++) {
+    status.pwm[wheel] = (wheel == kFrontWheel || wheel == kRearWheel) ? controller.pwm(wheel) : 0;  // the other side: not here
+  }
   status.rx_good = receiver.good();
   status.rx_bad = receiver.bad();
   status.uptime_ms = now_ms;
@@ -103,11 +139,18 @@ void send_profile() {
 }  // namespace
 
 void setup() {
-  for (const MotorPins& motor : kDriveMotors) setup_motor(motor);
-  for (const MotorPins& motor : kMiddleMotors) setup_motor(motor);
+  setup_motor(kFrontMotor);
+  setup_motor(kRearMotor);
+#if HAS_MIDDLE_MOTOR
+  setup_motor(kMiddleMotor);
+#endif
   pinMode(STATUS_LED_PIN, OUTPUT);
   reset_reason = static_cast<uint8_t>(esp_reset_reason());
-  Serial.begin(SERIAL_BAUD);  // bring-up text only
+  Serial.begin(SERIAL_BAUD);
+#if DRIVE_ENCODERS
+  front_encoder = encoders::start(kFrontEncoder);
+  rear_encoder = encoders::start(kRearEncoder);
+#endif
   net::begin();  // the Ethernet link comes up 1-3 s later; the motors stay off until a neutral command anyway
   enableLoopWDT();  // a hung loop resets the ESP32, which boots with motors off
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -134,7 +177,7 @@ void loop() {
   net::service(now_ms);
   uint8_t datagram[udp::kMaxDatagram];
   uint8_t source_ip[4];
-  for (int i = 0; i < 8; i++) {  // a few per pass: the PC sends one every 20 ms
+  for (int i = 0; i < 8; i++) {  // a few per pass: the base station sends one every 20 ms
     const size_t length = net::receive(datagram, sizeof(datagram), source_ip);
     if (length == 0) break;
     receiver.feed(source_ip, datagram, length, [&](const drive::Packet& packet) {
@@ -154,6 +197,9 @@ void loop() {
   if (now_ms - last_status_ms >= STATUS_PERIOD_MS) {
     last_status_ms = now_ms;
     send_status(now_ms);
+#if DRIVE_ENCODERS
+    print_encoders();
+#endif
   }
   if (link_watchdog.restart_due(now_ms, !controller.motors_enabled())) {
     // Commands were arriving and stopped: if the W5500 lost its setup, only initialising it again brings the link

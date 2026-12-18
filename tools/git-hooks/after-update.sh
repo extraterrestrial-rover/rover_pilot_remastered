@@ -27,6 +27,6 @@ if [ -f "$root/LINK.md" ]; then
   sed -n '/^## On this branch/,/^## /{/^## /!p;}' "$root/LINK.md" | sed '/^$/d'
 fi
 if pgrep -f 'rover_pilot_remastered/drive_node' >/dev/null 2>&1; then
-  echo "  drive_node is still running the previous build: Ctrl-C rover.launch.py and launch it again"
+  echo "  drive_node is still running the previous build: Ctrl-C base_station.launch.py (or drive.launch.py) and launch it again"
 fi
 exit 0

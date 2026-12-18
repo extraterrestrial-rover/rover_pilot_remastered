@@ -1,4 +1,4 @@
-# Shared by base_teleop (base station) and drive_node (rover). Both machines must use the same values.
+# Shared by base_teleop and drive_node, which both run on the base station laptop.
 # The fitted wheel's size is in config/wheels/<wheels>.yaml, chosen with the `wheels:=` launch argument.
 # Use decimal points for every number: ROS 2 parameters are typed.
 /**:
@@ -29,10 +29,13 @@ base_teleop:
 
 drive_node:
   ros__parameters:
-    # master_host and interface: set with the launch arguments master:= (default 192.168.77.2) and interface:=.
-    # A value here would override the launch argument, because node-specific entries take precedence.
-    master_port: 47700         # the ESP32's UDP port; MUST equal ESP_UDP_PORT in firmware/include/config.h
-    local_port: 47701          # this PC's UDP port; MUST equal PC_UDP_PORT (the CAN bridge uses it too: one at a time)
+    # left_host, right_host and interface: set with the launch arguments left:= (default 192.168.1.71), right:=
+    # (default 192.168.1.72) and interface:=. A value here would override the launch argument, because node-specific
+    # entries take precedence.
+    master_port: 47700         # both ESP32s' UDP port; MUST equal ESP_UDP_PORT in firmware/include/config.h
+    left_local_port: 47701     # this laptop's port for the left ESP32's status; MUST equal LEFT_BASE_UDP_PORT
+    right_local_port: 47702    # and for the right one's; MUST equal RIGHT_BASE_UDP_PORT
+    side_lost_s: 0.5           # one ESP32 silent this long (status is 10 Hz) -> e-stop to both sides
     rate_hz: 50.0
     cmd_timeout_s: 0.3         # /cmd_vel older than this -> zero targets
     estop_timeout_s: 0.5       # e-stop heartbeat older than this -> e-stop
