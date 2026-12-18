@@ -29,6 +29,7 @@ def generate_launch_description():
                               description='also run the drive node (false: run drive.launch.py on its own)'),
         DeclareLaunchArgument('left', default_value='192.168.1.71', description="left drive ESP32's address (LINK.md)"),
         DeclareLaunchArgument('right', default_value='192.168.1.72', description="right drive ESP32's address (LINK.md)"),
+        DeclareLaunchArgument('encoder', default_value='true', description='print all four encoder rates in ticks/s over TCP'),
         DeclareLaunchArgument('interface', default_value='',
                               description="the base station's port to the radio: send only through it (Linux)"),
         # joy_node (the raw SDL joystick) reads this PS5's axes reliably; game_controller_node did not. deadzone 0 keeps
@@ -40,6 +41,7 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(share / 'launch' / 'drive.launch.py')),
             launch_arguments={'wheels': LaunchConfiguration('wheels'), 'left': LaunchConfiguration('left'),
+                              'encoder': LaunchConfiguration('encoder'),
                               'right': LaunchConfiguration('right'),
                               'interface': LaunchConfiguration('interface')}.items(),
             condition=IfCondition(LaunchConfiguration('drive'))),

@@ -15,7 +15,7 @@
 #error "Build with -e left or -e right (DRIVE_SIDE): each ESP32 drives one side of the rover"
 #endif
 
-// USB: flashing, bring-up text and optional encoder counts. The packets travel over Ethernet.
+// USB: flashing, bring-up text. The packets travel over Ethernet.
 #define SERIAL_BAUD 115200
 
 // The W5500 module on SPI. The ESP32's usual SPI pins are not used, so the bus is routed to free GPIOs; at this clock
@@ -112,7 +112,8 @@ constexpr MotorPins kMiddleMotor = {32, 33, 0};
 #error "DRIVE_MIDDLE_WHEEL needs middle motor pins on this side"
 #endif
 
-// Optional A/B wheel encoders. Check these example GPIOs against the wiring before enabling.
+// Two quadrature encoders per side. GPIO 18/19 are reserved for Ethernet on the left.
+#define ENCODER_TCP_PORT 47703
 #ifndef DRIVE_ENCODERS
 #define DRIVE_ENCODERS 0
 #endif
@@ -122,8 +123,8 @@ struct EncoderPins {
   int b;
 };
 #if DRIVE_SIDE == DRIVE_SIDE_LEFT
-constexpr EncoderPins kFrontEncoder = {12, 14};
-constexpr EncoderPins kRearEncoder = {25, 26};
+constexpr EncoderPins kFrontEncoder = {25, 26};
+constexpr EncoderPins kRearEncoder = {21, 22};
 #else
 constexpr EncoderPins kFrontEncoder = {18, 19};
 constexpr EncoderPins kRearEncoder = {27, 14};
