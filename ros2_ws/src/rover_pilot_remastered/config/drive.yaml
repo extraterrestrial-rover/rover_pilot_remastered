@@ -13,7 +13,7 @@ base_teleop:
   ros__parameters:
     # PS5 DualSense through joy's joy_node (base_station.launch.py). Check the indices with `ros2 topic echo /joy` (README).
     axis_linear: 1             # left stick up/down: up = +1 = forward
-    axis_angular: 2        # right stick left/right: left = +1 = turn left
+    axis_angular: 3            # right stick left/right: left = +1 = turn left
     invert_linear: false
     invert_angular: false
     deadzone: 0.08

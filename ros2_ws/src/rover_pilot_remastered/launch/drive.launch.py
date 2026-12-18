@@ -6,13 +6,11 @@ base_station.launch.py includes this; launch it alone to restart the drive node 
                                                        [interface:=<the base station's port to the radio>]
 """
 import os
-import sys
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, LogInfo
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, LogInfo
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 
@@ -27,14 +25,8 @@ def generate_launch_description():
         DeclareLaunchArgument('wheels', default_value='wheel_28cm', description='wheel profile in config/wheels'),
         DeclareLaunchArgument('left', default_value='192.168.1.71', description="left drive ESP32's address (LINK.md)"),
         DeclareLaunchArgument('right', default_value='192.168.1.72', description="right drive ESP32's address (LINK.md)"),
-        DeclareLaunchArgument('encoder', default_value='true', description='print all four encoder rates in ticks/s over TCP'),
         DeclareLaunchArgument('interface', default_value='',
                               description="the base station's port to the radio: send only through it (Linux)"),
-        *[ExecuteProcess(
-            cmd=[sys.executable, '-m', 'rover_pilot_remastered.encoder_monitor', side, LaunchConfiguration(side),
-                 ['--interface=', LaunchConfiguration('interface')]],
-            name=f'{side}_encoders', output='screen', condition=IfCondition(LaunchConfiguration('encoder')))
-          for side in ('left', 'right')],
         Node(package='rover_pilot_remastered', executable='drive_node', name='drive_node', output='screen',
              parameters=[str(share / 'config' / 'drive.yaml'), wheels,
                          {'left_host': LaunchConfiguration('left'), 'right_host': LaunchConfiguration('right'),

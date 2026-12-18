@@ -22,7 +22,7 @@
 #include "config.h"
 #include "drive_core.h"
 #if DRIVE_ENCODERS
-#include "encoder_tcp.h"
+#include "encoders.h"
 #endif
 #include "link_watchdog.h"
 #include "net_link.h"
@@ -53,6 +53,23 @@ uint8_t tx_seq = 0;
 uint32_t last_control_ms = 0;
 uint32_t last_status_ms = 0;
 uint8_t reset_reason = 0;
+
+#if DRIVE_ENCODERS
+pcnt_unit_handle_t front_encoder;
+pcnt_unit_handle_t rear_encoder;
+
+void print_encoders() {
+  int front, rear;
+  if (pcnt_unit_get_count(front_encoder, &front) != ESP_OK ||
+      pcnt_unit_get_count(rear_encoder, &rear) != ESP_OK) return;
+  // Skip a sample if UART0 is busy so the drive loop never waits for serial output.
+  char line[80];
+  const int length = snprintf(line, sizeof(line), DRIVE_SIDE_NAME " ticks front=%d rear=%d\n", front, rear);
+  if (length > 0 && length < static_cast<int>(sizeof(line)) && Serial.availableForWrite() >= length) {
+    Serial.write(reinterpret_cast<const uint8_t*>(line), length);
+  }
+}
+#endif
 
 void setup_motor(const MotorPins& motor) {
   pinMode(motor.dir_pin, OUTPUT);
@@ -130,10 +147,11 @@ void setup() {
   pinMode(STATUS_LED_PIN, OUTPUT);
   reset_reason = static_cast<uint8_t>(esp_reset_reason());
   Serial.begin(SERIAL_BAUD);
-  net::begin();  // the Ethernet link comes up 1-3 s later; the motors stay off until a neutral command anyway
 #if DRIVE_ENCODERS
-  encoders::start_stream();
+  front_encoder = encoders::start(kFrontEncoder);
+  rear_encoder = encoders::start(kRearEncoder);
 #endif
+  net::begin();  // the Ethernet link comes up 1-3 s later; the motors stay off until a neutral command anyway
   enableLoopWDT();  // a hung loop resets the ESP32, which boots with motors off
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   // Arduino's task watchdog fires after 5 s: a hung loop would keep the last PWM that long, because the 300 ms command
@@ -179,6 +197,9 @@ void loop() {
   if (now_ms - last_status_ms >= STATUS_PERIOD_MS) {
     last_status_ms = now_ms;
     send_status(now_ms);
+#if DRIVE_ENCODERS
+    print_encoders();
+#endif
   }
   if (link_watchdog.restart_due(now_ms, !controller.motors_enabled())) {
     // Commands were arriving and stopped: if the W5500 lost its setup, only initialising it again brings the link
